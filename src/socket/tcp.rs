@@ -1915,7 +1915,11 @@ impl<'a> Socket<'a> {
                         }
                     }
                     (true, false) => {
-                        if window_start <= segment_start && segment_start < window_end {
+                        // An ACK of one that has filled our window is right behind it.
+                        if window_start <= segment_start
+                            && (segment_start < window_end
+                                || segment_start == window_end && repr.is_empty())
+                        {
                             true
                         } else {
                             net_debug!("zero-length segment not inside window, will send an ACK.");
