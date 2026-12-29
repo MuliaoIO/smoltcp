@@ -11324,6 +11324,51 @@ mod test {
         assert_reads_and_ends(&mut s, b"abcdef");
     }
 
+    /// The window ends in the middle of the last segment. What is cut off is not here, so the end is not here either: both
+    /// come again (RFC 9293, 3.10.7.4: what is outside of the window is trimmed off, the FIN too).
+    #[test]
+    fn test_a_fin_behind_data_that_the_window_cuts_off_is_not_taken() {
+        for close in [false, true] {
+            let mut s = socket_established_with_buffer_sizes(64, 8);
+            if close {
+                s.close();
+                recv!(s, time 0, Ok(TcpRepr {
+                    control: TcpControl::Fin,
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    window_len: 8,
+                    ..RECV_TEMPL
+                }));
+            }
+            let state = s.state;
+            send!(s, time 0, from_there(0, b"abcdefghijkl", TcpControl::Fin));
+            assert_eq!(s.state, state);
+            let mut b = [0; 64];
+            assert_eq!(s.recv_slice(&mut b), Ok(8));
+            assert_eq!(&b[..8], b"abcdefgh");
+            assert_eq!(s.recv_slice(&mut b), Ok(0));
+            recv!(s, time 0, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1 + close as usize,
+                ack_number: Some(REMOTE_SEQ + 1 + 8),
+                window_len: 8,
+                ..RECV_TEMPL
+            }));
+            send!(s, time 0, from_there(8, b"ijkl", TcpControl::Fin));
+            assert_ne!(s.state, state);
+            assert_reads_and_ends(&mut s, b"ijkl");
+        }
+    }
+
+    /// The FIN itself has no place in the window when the data has filled it. That is no reason not to take it: all before
+    /// it is here.
+    #[test]
+    fn test_a_fin_right_behind_a_window_that_its_data_fills_is_taken() {
+        let mut s = socket_established_with_buffer_sizes(64, 8);
+        send!(s, from_there(0, b"abcdefgh", TcpControl::Fin));
+        assert_eq!(s.state, State::CloseWait);
+        assert_reads_and_ends(&mut s, b"abcdefgh");
+    }
+
     // Local: a window that stays closed when there is nothing more to send.
 
     /// Six octets are to be sent and the window is closed. The first of them was sent to probe it.
