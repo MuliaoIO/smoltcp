@@ -53,31 +53,31 @@ window of 256 KB on the one with 100 ms. Where nothing is lost at random, packet
 
 | Mbit/s, there and back | queue | lost at random | one stream: upstream | here | | two streams: upstream | here | |
 |---|---|---|---|---|---|---|---|---|
-| 36, 20 ms | 64 KB | none | 1996 | 2732 | 1.37 times | 2905 | 3871 | 1.33 times |
-| 36, 20 ms | 256 KB | none | 2104 | 2658 | 1.26 times | 3395 | 4056 | 1.19 times |
-| 36, 20 ms | 1 MB | none | 3857 | 3950 | 1.02 times | 3638 | 4080 | 1.12 times |
-| 36, 50 ms | 64 KB | none | 1036 | 2737 | 2.64 times | 2147 | 3179 | 1.48 times |
-| 36, 50 ms | 256 KB | none | 1646 | 3033 | 1.84 times | 2456 | 3800 | 1.55 times |
+| 36, 20 ms | 64 KB | none | 1996 | 3765 | 1.89 times | 2905 | 4032 | 1.39 times |
+| 36, 20 ms | 256 KB | none | 2104 | 3658 | 1.74 times | 3395 | 4025 | 1.19 times |
+| 36, 20 ms | 1 MB | none | 3857 | 3950 | 1.02 times | 3638 | 4081 | 1.12 times |
+| 36, 50 ms | 64 KB | none | 1036 | 3291 | 3.18 times | 2147 | 3660 | 1.70 times |
+| 36, 50 ms | 256 KB | none | 1646 | 3334 | 2.03 times | 2456 | 3858 | 1.57 times |
 | 36, 50 ms | 1 MB | none | 3257 | 3483 | 1.07 times | 3791 | 3898 | 1.03 times |
-| 200, 20 ms | 64 KB | none | 2537 | 6720 | 2.65 times | 6116 | 11072 | 1.81 times |
-| 200, 20 ms | 256 KB | none | 13190 | 11995 | **0.91 times** | 10618 | 17778 | 1.67 times |
+| 200, 20 ms | 64 KB | none | 2537 | 8736 | 3.44 times | 6116 | 13082 | 2.14 times |
+| 200, 20 ms | 256 KB | none | 13190 | 12036 | **0.91 times** | 10618 | 18821 | 1.77 times |
 | 200, 20 ms | 1 MB | none | 13190 | 15328 | 1.16 times | 17954 | 19401 | 1.08 times |
-| 200, 100 ms | 64 KB | none | 1035 | 917 | **0.89 times** | 2006 | 1807 | **0.90 times** |
-| 10, 60 ms | 64 KB | none | 514 | 781 | 1.52 times | 878 | 1003 | 1.14 times |
-| 10, 60 ms | 256 KB | none | 522 | 730 | 1.40 times | 909 | 1097 | 1.21 times |
-| 36, 50 ms | 1 MB | 0.1% | 1617 | 1998 | 1.24 times | 2879 | 3075 | 1.07 times |
-| 36, 50 ms | 1 MB | 1% | 348 | 428 | 1.23 times | 650 | 809 | 1.24 times |
+| 200, 100 ms | 64 KB | none | 1035 | 917 | **0.89 times** | 2006 | 1842 | **0.92 times** |
+| 10, 60 ms | 64 KB | none | 514 | 984 | 1.92 times | 878 | 1116 | 1.27 times |
+| 10, 60 ms | 256 KB | none | 522 | 916 | 1.75 times | 909 | 1094 | 1.20 times |
+| 36, 50 ms | 1 MB | 0.1% | 1617 | 2006 | 1.24 times | 2879 | 3123 | 1.08 times |
+| 36, 50 ms | 1 MB | 1% | 348 | 427 | 1.23 times | 650 | 796 | 1.22 times |
 
 **Three of the 28 are slower than upstream.** More is dropped there, by the queue being full:
 
 | line | against upstream | dropped with upstream | dropped here |
 |---|---|---|---|
-| 200 Mbit/s, 100 ms, a queue of 64 KB, one stream | 0.89 times | 0.0% | 1.9% |
-| 200 Mbit/s, 100 ms, a queue of 64 KB, two streams | 0.90 times | 0.2% | 2.0% |
-| 200 Mbit/s, 20 ms, a queue of 256 KB, one stream | 0.91 times | 0.0% | 0.3% |
+| 200 Mbit/s, 100 ms, a queue of 64 KB, one stream | 0.89 times | 0.0% | 1.8% |
+| 200 Mbit/s, 20 ms, a queue of 256 KB, one stream | 0.91 times | 0.0% | 0.4% |
+| 200 Mbit/s, 100 ms, a queue of 64 KB, two streams | 0.92 times | 0.2% | 1.8% |
 
-The runs of one line differ. The slowest of all against upstream's of the same number had 0.73 times as much:
-36 Mbit/s, 50 ms, a queue of 1 MB, one stream, 1% lost at random.
+The runs of one line differ. The slowest of all against upstream's of the same number had 0.71 times as much:
+200 Mbit/s, 100 ms, a queue of 64 KB, two streams.
 
 It is a simulator: no line of the real world has been measured for this table.
 
@@ -92,7 +92,7 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `tcp.rs`, `gap_to_resend` | a fast retransmit sends what was sent before and nothing else, and a FIN alone too | it sent octets for which the other end may have no room (upstream issue 1234), and lost a FIN that was alone for good (upstream issue 1276) | `test_fast_retransmit_sends_nothing_new`, `test_fast_retransmit_of_a_fin_alone` |
 | `tcp.rs`, `on_sack` | what the other end says it has (SACK, RFC 2018) is kept: sorted, apart, in flight, 32 ranges at most | upstream sends SACK and takes no notice of it (upstream issues 256, 1275). Whoever is there may say anything, and as much of it as he likes | `test_sack_ranges_are_kept_sorted_and_apart`, `test_sack_of_what_is_not_in_flight_is_ignored`, `test_sack_keeps_the_nearest_ranges_when_there_are_too_many`, `test_sack_from_somebody_who_lies` |
 | `tcp.rs`, `gaps`, `gap_to_resend` | all that is missing is sent again in one round, each segment once (RFC 6675) | it was one segment for each round trip | `test_sack_repairs_every_gap_in_one_round`, `test_sack_first_gap_is_repaired_whatever_the_window`, `tests/netsim.rs` |
-| `tcp.rs`, `pipe`, and no `on_dup_ack` with SACK | what arrived and what is lost is not counted as on the way | otherwise the window is full of what is no longer there, or counts it twice | `test_sack_what_arrived_makes_room_in_the_window`, `test_sack_repairs_no_faster_than_the_window_allows`, `test_sack_window_is_not_made_larger_for_what_arrived` |
+| `tcp.rs`, `pipe`, and no `on_dup_ack` with SACK | what arrived and what is lost is not counted as on the way | otherwise the window is full of what is no longer there, or counts it twice | `test_sack_what_arrived_makes_room_in_the_window`, `test_sack_window_is_not_made_larger_for_what_arrived` |
 | `tcp.rs`, `process` | more than three segments behind a gap are a loss, whatever the number of ACKs | ACKs get lost too | `test_sack_one_ack_is_enough_to_see_a_loss` |
 | `tcp.rs`, `dispatch` when the timer runs out, and `reset` | forgets what the other end said it has | it may throw that away (RFC 2018, 8) | `test_sack_is_forgotten_when_the_timer_runs_out`, `test_sack_does_not_outlive_the_connection` |
 | `tcp.rs`, `process`, the window | an empty segment right behind a window that is full is in order | it is the ACK of one who has filled our window, and what it says still counts | `test_an_ack_right_behind_a_full_window_counts` |
@@ -102,3 +102,4 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `tcp.rs`, `process`, an RST in SYN-RECEIVED | a socket that listened listens again as a new one | it kept what the last connection was told of our window. The first ACK of the next was measured against it, and with numbers chosen for it that panicked (upstream issue 1266, the first of it) | `test_syn_received_rst_forgets_the_window_it_offered` |
 | `tcp.rs`, `process`, a FIN behind what the window cuts off | it is not taken, and comes again with what was cut off | the octets were dropped and the FIN was taken: whoever read up to the end had less than was sent, and no error. The end of a window may move back by what its scale rounds off, so two ends that do what they should can get there (upstream issue 1228) | `test_a_fin_behind_data_that_the_window_cuts_off_is_not_taken` |
 | `tcp.rs`, `gap_to_resend`, `resent_at`, and `process` | with SACK, only what is known to be missing is sent again, and an ACK that knows of no gap tells of no loss (RFC 6675, 2) | what was still on its way went twice, and brought ACKs that looked like the next loss | `test_sack_what_is_on_its_way_is_not_sent_again`, `test_sack_an_ack_that_knows_of_no_gap_tells_of_no_loss` |
+| `tcp.rs`, `Reduction` | while losses are being repaired, as much goes as arrives (Proportional Rate Reduction, RFC 9937) | all that the losses made room for went at once, into the queue that had just been full | `test_sack_repairs_no_faster_than_segments_arrive`, `test_reduction_is_spread_over_all_that_arrives`, `test_sack_an_empty_ack_takes_no_room`, `netsim_queue_filled_by_oneself` |
