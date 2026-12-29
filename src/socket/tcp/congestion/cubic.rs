@@ -485,15 +485,17 @@ mod test {
         assert_eq!(cubic.recovery_start, None);
         assert_eq!(cubic.w_max, w_max_before_rto);
 
-        // slow start grows by at most the MSS per ack
+        // slow start grows by what was ACKed, and by no more than the window itself
+        ack(&mut cubic, MSS * 2, Instant::from_millis(0));
+        assert_eq!(cubic.window(), MSS * 2);
         let initial_cwnd = cubic.window();
-        for i in 0..10 {
+        for i in 0..4 {
             let initial_cwnd = cubic.window();
             let now = Instant::from_millis(i);
             ack(&mut cubic, MSS * 2, now);
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), initial_cwnd + MSS * 2);
         }
-        assert_eq!(cubic.window(), initial_cwnd + MSS * 10);
+        assert_eq!(cubic.window(), initial_cwnd + MSS * 8);
 
         // slow start uses the number of ACKed bytes if they're less than the MSS
         let initial_cwnd = cubic.window();
@@ -511,6 +513,31 @@ mod test {
         ack(&mut cubic, MSS, Instant::from_millis(30));
         assert_eq!(cubic.window(), initial_cwnd + MSS);
         assert_eq!(cubic.ssthresh, initial_cwnd + MSS);
+    }
+
+    #[test]
+    fn one_ack_for_many_segments_counts_like_many_acks() {
+        for (what, ssthresh) in [("slow start", usize::MAX), ("avoidance", MSS)] {
+            let grown = |acks: usize| {
+                let mut cubic = Cubic::new();
+                cubic.set_mss(MSS);
+                cubic.set_remote_window(MSS * 1000);
+                cubic.cwnd = MSS * 32;
+                cubic.ssthresh = ssthresh;
+                // So much later than the start of this phase that the curve asks for more.
+                ack(&mut cubic, 1, Instant::from_millis(0));
+                for _ in 0..acks {
+                    ack(&mut cubic, MSS * 16 / acks, Instant::from_millis(4000));
+                }
+                cubic.window() - MSS * 32
+            };
+            let (one, many) = (grown(1), grown(16));
+            assert!(many > MSS, "{what}: it has to grow at all, {many}");
+            assert!(
+                one * 10 >= many * 8,
+                "{what}: {one} for one ACK, {many} for sixteen"
+            );
+        }
     }
 
     #[test]

@@ -7170,6 +7170,262 @@ mod test {
         });
     }
 
+    // Local: losses are repaired with what the other end says of them (SACK, RFC 2018 and 6675).
+
+    /// Ten segments of three octets are on the way, and the other end understands SACK.
+    fn socket_with_ten_segments_sent() -> TestSocket {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+        send!(s, time 0, sack(0, &[]));
+        s.send_slice(b"aaabbbcccdddeeefffggghhhiiijjj").unwrap();
+        for i in 0..10 {
+            recv!(s, time 1000, Ok(segment(i)));
+        }
+        recv_nothing!(s, time 1000);
+        s
+    }
+
+    fn segment(i: usize) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 3 * i,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"aaabbbcccdddeeefffggghhhiiijjj"[3 * i..3 * i + 3],
+            ..RECV_TEMPL
+        }
+    }
+
+    /// All before segment `ack` arrived, and of what is behind it these: from one up to another.
+    fn sack(ack: usize, arrived: &[(usize, usize)]) -> TcpRepr<'static> {
+        let at = |i: usize| (LOCAL_SEQ + 1 + 3 * i).0 as u32;
+        let mut sack_ranges = [None; 3];
+        for (range, (l, r)) in sack_ranges.iter_mut().zip(arrived) {
+            *range = Some((at(*l), at(*r)));
+        }
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 3 * ack),
+            sack_ranges,
+            ..SEND_TEMPL
+        }
+    }
+
+    #[test]
+    fn test_sack_repairs_every_gap_in_one_round() {
+        let mut s = socket_with_ten_segments_sent();
+        // 1, 4 and 6 are lost. The ACKs come as the others arrive.
+        send!(s, time 1100, sack(1, &[]));
+        send!(s, time 1100, sack(1, &[(2, 3)]));
+        send!(s, time 1100, sack(1, &[(2, 4)]));
+        recv_nothing!(s, time 1100);
+        send!(s, time 1100, sack(1, &[(5, 6), (2, 4)]));
+        recv!(s, time 1100, [segment(1), segment(4)]);
+        send!(s, time 1100, sack(1, &[(7, 8), (5, 6), (2, 4)]));
+        recv!(s, time 1100, [segment(6)]);
+        // And none of them twice.
+        send!(s, time 1100, sack(1, &[(7, 9), (5, 6), (2, 4)]));
+        send!(s, time 1100, sack(1, &[(7, 10), (5, 6), (2, 4)]));
+        recv_nothing!(s, time 1100);
+        send!(s, time 1200, sack(4, &[(7, 10), (5, 6)]));
+        for _ in 0..5 {
+            send!(s, time 1200, sack(6, &[(7, 10)]));
+        }
+        recv_nothing!(s, time 1200);
+        send!(s, time 1200, sack(10, &[]));
+        recv_nothing!(s, time 1200);
+    }
+
+    #[test]
+    fn test_sack_one_ack_is_enough_to_see_a_loss() {
+        let mut s = socket_with_ten_segments_sent();
+        send!(s, time 1100, sack(0, &[(1, 4)]));
+        recv_nothing!(s, time 1100);
+        send!(s, time 1100, sack(0, &[(1, 5)]));
+        recv!(s, time 1100, [segment(0)]);
+    }
+
+    #[test]
+    fn test_sack_second_loss_is_seen_after_the_first_is_repaired() {
+        let mut s = socket_with_ten_segments_sent();
+        send!(s, time 1100, sack(0, &[(1, 10)]));
+        recv!(s, time 1100, [segment(0)]);
+        s.send_slice(b"0123456789abcdefgh").unwrap();
+        while s.flight_size() < 48 {
+            assert_eq!(
+                s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<_, ()>(())),
+                Ok(())
+            );
+        }
+        send!(s, time 1200, sack(10, &[]));
+        send!(s, time 1200, sack(10, &[(11, 15)]));
+        recv!(s, time 1200, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 30,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"012"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    /// 64 segments of a hundred octets are on the way, and the congestion window is as large.
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn socket_with_a_full_congestion_window() -> TestSocket {
+        const ALL: usize = 6400;
+        let mut s = socket_established_with_buffer_sizes(ALL, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_mss = 100;
+        s.remote_has_sack = true;
+        s.remote_win_len = ALL;
+        s.remote_win_scale = Some(5);
+        let control = s.congestion_controller.inner_mut();
+        control.set_mss(100);
+        while control.window() < ALL {
+            control.on_ack(Instant::ZERO, ALL, 0, &RttEstimator::default());
+        }
+        s.send_slice(&[7; ALL]).unwrap();
+        assert_eq!(send_all(&mut s), 64);
+        s
+    }
+
+    /// All before segment `ack` arrived, and from `l` up to `r`.
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn sack_of_hundreds(ack: usize, l: usize, r: usize) -> TcpRepr<'static> {
+        let at = |i: usize| (LOCAL_SEQ + 1 + 100 * i).0 as u32;
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 100 * ack),
+            window_len: 6400 / 32,
+            sack_ranges: [Some((at(l), at(r))), None, None],
+            ..SEND_TEMPL
+        }
+    }
+
+    /// Everything that wants to go now; how many segments it was.
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn send_all(s: &mut TestSocket) -> usize {
+        let mut sent = 0;
+        loop {
+            let mut went = false;
+            let r = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                went = !repr.payload.is_empty();
+                Ok::<_, ()>(())
+            });
+            assert_eq!(r, Ok(()));
+            if !went {
+                return sent;
+            }
+            sent += 1;
+            assert!(sent < 1000, "it never ends");
+        }
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_sack_repairs_no_faster_than_the_window_allows() {
+        let mut s = socket_with_a_full_congestion_window();
+        // Only the last eight arrive. All before them has to be sent again, but not all at once.
+        send!(s, time 100, sack_of_hundreds(0, 56, 64));
+        let first = send_all(&mut s);
+        assert!((40..52).contains(&first), "{first}");
+        // As that arrives, the rest goes.
+        send!(s, time 200, sack_of_hundreds(20, 56, 64));
+        assert_eq!(first + send_all(&mut s), 56);
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_sack_window_is_not_made_larger_for_what_arrived() {
+        let mut s = socket_with_a_full_congestion_window();
+        send!(s, time 100, sack_of_hundreds(0, 1, 5));
+        assert_eq!(send_all(&mut s), 1);
+        let window = s.congestion_controller.inner_mut().window();
+        for arrived in 6..20 {
+            send!(s, time 100, sack_of_hundreds(0, 1, arrived));
+        }
+        assert_eq!(s.congestion_controller.inner_mut().window(), window);
+    }
+
+    #[test]
+    fn test_sack_is_forgotten_when_the_timer_runs_out() {
+        let mut s = socket_with_ten_segments_sent();
+        send!(s, time 1100, sack(0, &[(1, 5)]));
+        recv!(s, time 1100, [segment(0)]);
+        // That one is lost too. The other end may have thrown away what it had: all goes again.
+        for i in 0..10 {
+            recv!(s, time 3000, Ok(segment(i)));
+        }
+        recv_nothing!(s, time 3000);
+        send!(s, time 3100, sack(1, &[]));
+        recv_nothing!(s, time 3100);
+    }
+
+    #[test]
+    fn test_without_sack_each_partial_ack_repairs_the_next() {
+        let mut s = socket_with_ten_segments_sent();
+        s.remote_has_sack = false;
+        // 1 and 2 are lost.
+        for _ in 0..4 {
+            send!(s, time 1100, sack(1, &[]));
+        }
+        recv!(s, time 1100, [segment(1)]);
+        send!(s, time 1200, sack(2, &[]));
+        recv!(s, time 1200, [segment(2)]);
+        send!(s, time 1300, sack(10, &[]));
+        recv_nothing!(s, time 1300);
+    }
+
+    #[test]
+    fn test_fast_retransmit_of_a_fin_alone() {
+        for sent_with_data in [true, false] {
+            let mut s = socket_with_ten_segments_sent();
+            s.close();
+            let fin = TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1 + 30,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            };
+            recv!(s, time 1000, [fin]);
+            if sent_with_data {
+                // The last segment and the FIN: they go together this time.
+                send!(s, time 1100, sack(9, &[]));
+                for _ in 0..3 {
+                    send!(s, time 1100, sack(9, &[]));
+                }
+                recv!(s, time 1100, [TcpRepr { control: TcpControl::Fin, ..segment(9) }]);
+            } else {
+                for _ in 0..4 {
+                    send!(s, time 1100, sack(10, &[]));
+                }
+                recv!(s, time 1100, [fin]);
+            }
+            let ack = TcpRepr {
+                ack_number: Some(LOCAL_SEQ + 1 + 31),
+                ..sack(0, &[])
+            };
+            send!(s, time 1200, ack);
+            assert_eq!(s.state, State::FinWait2);
+            recv_nothing!(s, time 1200);
+        }
+    }
+
+    #[test]
+    fn test_fast_retransmit_sends_nothing_new() {
+        let mut s = socket_established();
+        send!(s, time 0, TcpRepr { window_len: 3, ..sack(0, &[]) });
+        s.send_slice(b"abcdef").unwrap();
+        let first = TcpRepr {
+            payload: &b"abc"[..],
+            ..segment(0)
+        };
+        recv!(s, time 1000, [first]);
+        for _ in 0..3 {
+            send!(s, time 1100, TcpRepr { window_len: 3, ..sack(0, &[]) });
+        }
+        // The other end has no room for "def".
+        recv!(s, time 1100, [first]);
+    }
+
     #[test]
     fn test_fast_retransmit_duplicate_detection_with_data() {
         let mut s = socket_established();
