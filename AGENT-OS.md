@@ -53,20 +53,20 @@ window of 256 KB on the one with 100 ms. Where nothing is lost at random, packet
 
 | Mbit/s, there and back | queue | lost at random | one stream: upstream | here | | two streams: upstream | here | |
 |---|---|---|---|---|---|---|---|---|
-| 36, 20 ms | 64 KB | none | 1996 | 2485 | 1.25 times | 2905 | 3661 | 1.26 times |
-| 36, 20 ms | 256 KB | none | 2104 | 2565 | 1.22 times | 3395 | 3864 | 1.14 times |
+| 36, 20 ms | 64 KB | none | 1996 | 2732 | 1.37 times | 2905 | 3871 | 1.33 times |
+| 36, 20 ms | 256 KB | none | 2104 | 2658 | 1.26 times | 3395 | 4056 | 1.19 times |
 | 36, 20 ms | 1 MB | none | 3857 | 3950 | 1.02 times | 3638 | 4080 | 1.12 times |
-| 36, 50 ms | 64 KB | none | 1036 | 2554 | 2.47 times | 2147 | 3595 | 1.67 times |
-| 36, 50 ms | 256 KB | none | 1646 | 3014 | 1.83 times | 2456 | 3822 | 1.56 times |
+| 36, 50 ms | 64 KB | none | 1036 | 2737 | 2.64 times | 2147 | 3179 | 1.48 times |
+| 36, 50 ms | 256 KB | none | 1646 | 3033 | 1.84 times | 2456 | 3800 | 1.55 times |
 | 36, 50 ms | 1 MB | none | 3257 | 3483 | 1.07 times | 3791 | 3898 | 1.03 times |
-| 200, 20 ms | 64 KB | none | 2537 | 4591 | 1.81 times | 6116 | 11294 | 1.85 times |
-| 200, 20 ms | 256 KB | none | 13190 | 11995 | **0.91 times** | 10618 | 18002 | 1.70 times |
+| 200, 20 ms | 64 KB | none | 2537 | 6720 | 2.65 times | 6116 | 11072 | 1.81 times |
+| 200, 20 ms | 256 KB | none | 13190 | 11995 | **0.91 times** | 10618 | 17778 | 1.67 times |
 | 200, 20 ms | 1 MB | none | 13190 | 15328 | 1.16 times | 17954 | 19401 | 1.08 times |
 | 200, 100 ms | 64 KB | none | 1035 | 917 | **0.89 times** | 2006 | 1807 | **0.90 times** |
-| 10, 60 ms | 64 KB | none | 514 | 708 | 1.38 times | 878 | 973 | 1.11 times |
-| 10, 60 ms | 256 KB | none | 522 | 696 | 1.33 times | 909 | 1064 | 1.17 times |
+| 10, 60 ms | 64 KB | none | 514 | 781 | 1.52 times | 878 | 1003 | 1.14 times |
+| 10, 60 ms | 256 KB | none | 522 | 730 | 1.40 times | 909 | 1097 | 1.21 times |
 | 36, 50 ms | 1 MB | 0.1% | 1617 | 1998 | 1.24 times | 2879 | 3075 | 1.07 times |
-| 36, 50 ms | 1 MB | 1% | 348 | 433 | 1.24 times | 650 | 815 | 1.25 times |
+| 36, 50 ms | 1 MB | 1% | 348 | 428 | 1.23 times | 650 | 809 | 1.24 times |
 
 **Three of the 28 are slower than upstream.** More is dropped there, by the queue being full:
 
@@ -76,8 +76,8 @@ window of 256 KB on the one with 100 ms. Where nothing is lost at random, packet
 | 200 Mbit/s, 100 ms, a queue of 64 KB, two streams | 0.90 times | 0.2% | 2.0% |
 | 200 Mbit/s, 20 ms, a queue of 256 KB, one stream | 0.91 times | 0.0% | 0.3% |
 
-The runs of one line differ. The slowest of all against upstream's of the same number had 0.75 times as much:
-200 Mbit/s, 100 ms, a queue of 64 KB, two streams.
+The runs of one line differ. The slowest of all against upstream's of the same number had 0.73 times as much:
+36 Mbit/s, 50 ms, a queue of 1 MB, one stream, 1% lost at random.
 
 It is a simulator: no line of the real world has been measured for this table.
 
@@ -101,3 +101,4 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `tcp.rs`, `process`, the probe of a closed window | ends when all has arrived, also if the window stays closed | the timer was left running out. With our FIN acknowledged too, an empty ACK went out each time the socket was asked, without end: the other end could keep a processor and the line busy with it (upstream issue 1266, the second of it) | `test_zero_window_probe_ends_with_the_data` |
 | `tcp.rs`, `process`, an RST in SYN-RECEIVED | a socket that listened listens again as a new one | it kept what the last connection was told of our window. The first ACK of the next was measured against it, and with numbers chosen for it that panicked (upstream issue 1266, the first of it) | `test_syn_received_rst_forgets_the_window_it_offered` |
 | `tcp.rs`, `process`, a FIN behind what the window cuts off | it is not taken, and comes again with what was cut off | the octets were dropped and the FIN was taken: whoever read up to the end had less than was sent, and no error. The end of a window may move back by what its scale rounds off, so two ends that do what they should can get there (upstream issue 1228) | `test_a_fin_behind_data_that_the_window_cuts_off_is_not_taken` |
+| `tcp.rs`, `gap_to_resend`, `resent_at`, and `process` | with SACK, only what is known to be missing is sent again, and an ACK that knows of no gap tells of no loss (RFC 6675, 2) | what was still on its way went twice, and brought ACKs that looked like the next loss | `test_sack_what_is_on_its_way_is_not_sent_again`, `test_sack_an_ack_that_knows_of_no_gap_tells_of_no_loss` |

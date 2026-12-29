@@ -532,6 +532,8 @@ pub struct Socket<'a> {
     remote_last_seq: TcpSeqNumber,
     /// How far was sent before the timer had all of it sent again, until that is reached once more.
     rewound_from: Option<TcpSeqNumber>,
+    /// When the first segment was sent again, while losses are being repaired.
+    resent_at: Option<Instant>,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -644,6 +646,7 @@ impl<'a> Socket<'a> {
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
             rewound_from: None,
+            resent_at: None,
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
@@ -1549,8 +1552,12 @@ impl<'a> Socket<'a> {
             return (at == self.local_seq_no || self.cwnd_remaining() > 0).then_some((at, len));
         }
         // Without word of what arrived, only the first segment is known to be missing; the next one is when an ACK
-        // comes that goes past this one and not to the end (RFC 6582). In flight may be a FIN and no data.
-        (self.resent <= self.local_seq_no && self.flight_size() > 0)
+        // comes that goes past this one and not to the end (RFC 6582). In flight may be a FIN and no data. One that
+        // tells us what arrived tells us what is missing: anything else is on its way, and sent again it would bring
+        // the very ACKs that look like the next loss.
+        ((!self.remote_has_sack || self.resent_at.is_none())
+            && self.resent <= self.local_seq_no
+            && self.flight_size() > 0)
             .then(|| (self.local_seq_no, self.flight_size()))
     }
 
@@ -2305,7 +2312,12 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 && self.recover.is_none() {
+                    // From one that has SACK, an ACK that knows of nothing behind a gap tells of no loss: it had
+                    // that segment already (RFC 6675, 2).
+                    if self.local_rx_dup_acks == 3
+                        && self.recover.is_none()
+                        && !(self.remote_has_sack && self.sacked.is_empty())
+                    {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2718,6 +2730,7 @@ impl<'a> Socket<'a> {
 
                 self.recover = Some(self.remote_last_seq);
                 self.resent = self.local_seq_no;
+                self.resent_at = None;
             }
 
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
@@ -3021,6 +3034,7 @@ impl<'a> Socket<'a> {
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
         if let Some(at) = resending {
             self.resent = at + repr.segment_len();
+            self.resent_at.get_or_insert(cx.now());
         }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
