@@ -11531,4 +11531,76 @@ mod test {
         assert_eq!(s.state, State::CloseWait);
         assert_reads_and_ends(&mut s, b"abcdef");
     }
+
+    // Local: a window that stays closed when there is nothing more to send.
+
+    /// Six octets are to be sent and the window is closed. The first of them was sent to probe it.
+    fn socket_probing(close: bool) -> TestSocket {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        if close {
+            s.close();
+        }
+        send!(s, time 0, closed_window(0));
+        recv!(s, time 1000, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"a"[..],
+            ..RECV_TEMPL
+        }]);
+        assert!(s.timer.is_zero_window_probe());
+        s
+    }
+
+    fn closed_window(arrived: usize) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + arrived),
+            window_len: 0,
+            ..SEND_TEMPL
+        }
+    }
+
+    #[test]
+    fn test_zero_window_probe_ends_with_the_data() {
+        // With our FIN, and before there is one.
+        for (close, arrived, state) in [(true, 7, State::FinWait2), (false, 6, State::Established)]
+        {
+            let mut s = socket_probing(close);
+            send!(s, time 1100, closed_window(arrived));
+            assert_eq!(s.state, state);
+            for time in [1100, 10_000, 100_000, 100_000] {
+                recv_nothing!(s, time time);
+            }
+            assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        }
+        // More to send, and the window is closed still.
+        let mut s = socket_probing(false);
+        send!(s, time 1100, closed_window(6));
+        s.send_slice(b"ghi").unwrap();
+        recv!(s, time 1200, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"g"[..],
+            ..RECV_TEMPL
+        }]);
+    }
+
+    /// Of the FIN there is no word yet. It needs no window, and is sent until there is.
+    #[test]
+    fn test_zero_window_probe_ends_and_the_fin_goes_on() {
+        let mut s = socket_probing(true);
+        send!(s, time 1100, closed_window(6));
+        for time in [1100, 10_000, 100_000] {
+            recv!(s, time time, [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1 + 6,
+                ack_number: Some(REMOTE_SEQ + 1),
+                ..RECV_TEMPL
+            }]);
+        }
+        send!(s, time 100_100, closed_window(7));
+        assert_eq!(s.state, State::FinWait2);
+        recv_nothing!(s, time 200_000);
+    }
 }
