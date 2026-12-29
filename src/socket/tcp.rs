@@ -2057,11 +2057,15 @@ impl<'a> Socket<'a> {
 
         // If a FIN is received at the end of the current segment, but
         // we have a hole in the assembler before the current segment, disregard this FIN.
-        if control == TcpControl::Fin && window_start < segment_start {
+        // The same if the end of the window has cut off data in front of it: that comes again, and the FIN with it.
+        if control == TcpControl::Fin && (window_start < segment_start || window_end < segment_end)
+        {
             tcp_trace!(
-                "ignoring FIN because we don't have full data yet. window_start={} segment_start={}",
+                "ignoring FIN because we don't have full data yet. window={}..{} segment={}..{}",
                 window_start,
-                segment_start
+                window_end,
+                segment_start,
+                segment_end
             );
             control = TcpControl::None;
         }
