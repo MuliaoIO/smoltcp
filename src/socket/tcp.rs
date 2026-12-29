@@ -11202,6 +11202,168 @@ mod test {
         assert_eq!(s.state, State::Closed);
     }
 
+    /// Two of these with a line between them, 20 ms each way. Both have so much to send, and the time it takes until both
+    /// have got it comes back; None if it isn't there after an hour.
+    fn both_send(much: usize, mut is_lost: impl FnMut(i64, &TcpRepr) -> bool) -> Option<i64> {
+        fn without_payload(r: &TcpRepr) -> TcpRepr<'static> {
+            TcpRepr {
+                src_port: REMOTE_END.port,
+                dst_port: LOCAL_PORT,
+                control: r.control,
+                seq_number: r.seq_number,
+                ack_number: r.ack_number,
+                window_len: r.window_len,
+                window_scale: r.window_scale,
+                max_seg_size: r.max_seg_size,
+                sack_permitted: r.sack_permitted,
+                sack_ranges: r.sack_ranges,
+                timestamp: r.timestamp,
+                payload: &[],
+            }
+        }
+
+        let end = |ours, theirs| {
+            let mut s = socket_established_with_buffer_sizes(512 << 10, 512 << 10);
+            #[cfg(feature = "socket-tcp-cubic")]
+            s.set_congestion_control(CongestionControl::Cubic);
+            s.set_nagle_enabled(false);
+            s.set_ack_delay(None);
+            (s.local_seq_no, s.remote_last_seq) = (ours, ours);
+            (s.remote_seq_no, s.remote_last_ack) = (theirs, Some(theirs));
+            s.remote_has_sack = true;
+            s.remote_mss = 1240;
+            s.congestion_controller.inner_mut().set_mss(1240);
+            s.remote_win_scale = Some(s.remote_win_shift);
+            s.remote_win_len = 512 << 10;
+            s
+        };
+        let mut ends = [end(LOCAL_SEQ, REMOTE_SEQ), end(REMOTE_SEQ, LOCAL_SEQ)];
+        let octets = |from: usize, n: usize| (from..from + n).map(|i| (i % 251) as u8);
+        let mut wires: [std::collections::VecDeque<_>; 2] = Default::default();
+        let (mut sent, mut got) = ([0; 2], [0; 2]);
+        for now in 0..3_600_000 {
+            for me in 0..2 {
+                let s = &mut ends[me];
+                s.cx.set_now(Instant::from_millis(now));
+                let mut out: Vec<(TcpRepr, Vec<u8>)> = vec![];
+                while wires[me].front().is_some_and(|(at, _, _)| *at <= now) {
+                    let (_, r, payload): (i64, TcpRepr, Vec<u8>) = wires[me].pop_front().unwrap();
+                    let r = TcpRepr {
+                        payload: &payload,
+                        ..r
+                    };
+                    let ip = IpReprIpvX(IpvXRepr {
+                        src_addr: REMOTE_ADDR,
+                        dst_addr: LOCAL_ADDR,
+                        next_header: IpProtocol::Tcp,
+                        payload_len: r.buffer_len(),
+                        hop_limit: 64,
+                    });
+                    if let Some((_, r)) = s.socket.process(&mut s.cx, &ip, &r) {
+                        out.push((without_payload(&r), r.payload.to_vec()));
+                    }
+                }
+                // Not all at once: whoever writes has something else to do too.
+                let more = (much - sent[me]).min(3000);
+                let more: Vec<_> = octets(sent[me], more).collect();
+                sent[me] += s.send_slice(&more).unwrap();
+                let mut arrived = vec![0; s.recv_queue()];
+                s.recv_slice(&mut arrived).unwrap();
+                assert!(arrived.iter().copied().eq(octets(got[me], arrived.len())));
+                got[me] += arrived.len();
+                loop {
+                    let before = out.len();
+                    let emit = |_: &mut Context, _, (_, r): (IpRepr, TcpRepr)| {
+                        out.push((without_payload(&r), r.payload.to_vec()));
+                        Ok::<_, ()>(())
+                    };
+                    s.socket.dispatch(&mut s.cx, emit).unwrap();
+                    if out.len() == before {
+                        break;
+                    }
+                    assert!(out.len() < 10_000, "it never stops sending");
+                }
+                for (r, payload) in out {
+                    let whole = TcpRepr {
+                        payload: &payload,
+                        ..r
+                    };
+                    if !is_lost(now, &whole) {
+                        wires[1 - me].push_back((now + 20, r, payload));
+                    }
+                }
+            }
+            if got == [much; 2] {
+                return Some(now);
+            }
+        }
+        None
+    }
+
+    /// Upstream's issue 1221. All that both have sent arrives, and nothing of what says so. Then both timers run out.
+    #[test]
+    fn test_both_ends_that_lose_all_acks_go_on() {
+        let took = both_send(8192, |now, r| r.payload.is_empty() && now < 300);
+        assert!(took.is_some_and(|t| t < 5_000), "{took:?}");
+    }
+
+    /// Both are sending when the line is cut for a while: a laptop that comes into another network.
+    #[test]
+    fn test_both_ends_go_on_after_the_line_was_cut() {
+        use rand::{Rng, SeedableRng};
+        for seed in 0..100 {
+            let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+            let from = rng.gen_range(20..150);
+            let cut = from..from + rng.gen_range(300..6000);
+            let loss = [0.0, 0.001, 0.01][rng.gen_range(0..3)];
+            let took = both_send(400_000, |now, _| cut.contains(&now) || rng.gen_bool(loss));
+            assert!(
+                took.is_some_and(|t| t < cut.end + 60_000),
+                "{seed}: {cut:?} {loss}: {took:?}"
+            );
+        }
+    }
+
+    /// Also when the timer has gone back and nothing can be sent again yet, and once all of it was, and more.
+    #[test]
+    fn test_an_empty_ack_has_the_highest_number_that_was_sent() {
+        let mut s = socket_with_ten_segments_sent();
+        let from_there = |at: usize, window_len, payload: &'static [u8]| TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + at,
+            ack_number: Some(LOCAL_SEQ + 1),
+            window_len,
+            payload,
+            ..SEND_TEMPL
+        };
+        let empty = |sent: usize, got: usize| TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + sent,
+            ack_number: Some(REMOTE_SEQ + 1 + got),
+            window_len: 64 - got as u16,
+            ..RECV_TEMPL
+        };
+        send!(s, time 1100, from_there(0, 0, b""));
+        recv_nothing!(s, time 3000);
+        assert_eq!(s.remote_last_seq, LOCAL_SEQ + 1);
+        send!(s, time 3000, from_there(0, 0, b"abc"));
+        recv!(s, time 3000, [empty(30, 3)]);
+
+        send!(s, time 3000, from_there(3, 256, b""));
+        for i in 0..10 {
+            recv!(s, time 3000, Ok(TcpRepr {
+                ack_number: Some(REMOTE_SEQ + 1 + 3),
+                window_len: 61,
+                ..segment(i)
+            }));
+        }
+        s.send_slice(b"xyz").unwrap();
+        recv!(s, time 3000, Ok(TcpRepr {
+            payload: b"xyz",
+            ..empty(30, 3)
+        }));
+        send!(s, time 3000, from_there(3, 256, b"def"));
+        recv!(s, time 3000, [empty(33, 6)]);
+    }
+
     /// The other end has filled our window, and a segment of it was lost. What it acknowledges still counts.
     #[test]
     fn test_an_ack_right_behind_a_full_window_counts() {
