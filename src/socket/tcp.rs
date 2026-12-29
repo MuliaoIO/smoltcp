@@ -7895,6 +7895,50 @@ mod test {
     }
 
     #[test]
+    fn test_sack_a_segment_lost_twice_is_repaired_without_the_timer() {
+        let mut s = socket_with_ten_segments_sent();
+        send!(s, time 1100, sack(0, &[(1, 10)]));
+        recv!(s, time 1100, [segment(0)]);
+        s.send_slice(b"0123456789abcdefgh").unwrap();
+        while s.flight_size() < 48 {
+            assert_eq!(
+                s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<_, ()>(())),
+                Ok(())
+            );
+        }
+        // Three of those that were sent after it are no proof yet.
+        send!(s, time 1200, sack(0, &[(1, 13)]));
+        recv_nothing!(s, time 1200);
+        send!(s, time 1200, sack(0, &[(1, 14)]));
+        recv!(s, time 1200, [segment(0)]);
+        send!(s, time 1200, sack(0, &[(1, 16)]));
+        recv_nothing!(s, time 1200);
+    }
+
+    /// The same behind the first gap, when that is closed and no tail is missing.
+    #[test]
+    fn test_sack_a_later_segment_lost_twice_is_repaired_without_the_timer() {
+        let mut s = socket_with_ten_segments_sent();
+        s.rtte.srtt = 100;
+        send!(s, time 1100, sack(0, &[(1, 3), (4, 6), (7, 10)]));
+        recv!(s, time 1100, [segment(0), segment(3), segment(6)]);
+        send!(s, time 1200, sack(3, &[(4, 10)]));
+        recv_nothing!(s, time 1200);
+        s.send_slice(b"0123456789abcdefgh").unwrap();
+        while s.flight_size() < 39 {
+            assert_eq!(
+                s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<_, ()>(())),
+                Ok(())
+            );
+        }
+        send!(s, time 1300, sack(3, &[(4, 13)]));
+        recv_nothing!(s, time 1300);
+        send!(s, time 1300, sack(3, &[(4, 14)]));
+        recv!(s, time 1300, [segment(3)]);
+        recv_nothing!(s, time 1300);
+    }
+
+    #[test]
     fn test_sack_what_arrived_makes_room_in_the_window() {
         let mut s = socket_with_ten_segments_sent();
         assert_eq!(s.pipe(), 30);

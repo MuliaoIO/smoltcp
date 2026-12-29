@@ -170,7 +170,7 @@ fn netsim_queue_filled_by_oneself() {
         r
     };
     let short = run(1, 0, 20, 64, 0.0, 2).throughput;
-    assert!(short > 2000.0, "{short}");
+    assert!(short > 2800.0, "{short}");
     let two = run(2, 0, 50, 256, 0.0, 8);
     assert!(
         two.min_throughput > 1200.0,
