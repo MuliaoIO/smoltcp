@@ -11149,4 +11149,109 @@ mod test {
         send!(s, time 1000, ack(behind));
         assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 6);
     }
+
+    // Local: nothing is behind a FIN (RFC 9293, 3.10.7.4).
+
+    /// From the other end, so many octets behind the first one, which is 0.
+    fn from_there(at: usize, payload: &'static [u8], control: TcpControl) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + at,
+            ack_number: Some(LOCAL_SEQ + 1),
+            control,
+            payload,
+            ..SEND_TEMPL
+        }
+    }
+
+    #[track_caller]
+    fn assert_reads_and_ends(s: &mut TestSocket, all: &[u8]) {
+        let mut b = [0; 64];
+        let n = s.recv_slice(&mut b).unwrap();
+        assert_eq!(&b[..n], all);
+        assert_eq!(s.recv_slice(&mut b), Err(RecvError::Finished));
+        assert!(s.assembler.is_empty(), "{}", s.assembler);
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn test_data_behind_a_fin_is_not_read() {
+        type Then = fn(&mut TestSocket);
+        let cases: [(fn() -> TestSocket, Then, State); 3] = [
+            (socket_established, |_| (), State::CloseWait),
+            (socket_established, |s| s.close(), State::LastAck),
+            (socket_fin_wait_1, |_| (), State::Closing),
+        ];
+        for (start, then, state) in cases {
+            let mut s = start();
+            send!(s, from_there(0, b"abcdef", TcpControl::Fin));
+            then(&mut s);
+            assert_eq!(s.state, state);
+            // Right behind it, and with a gap.
+            for at in [7, 10] {
+                for control in [TcpControl::None, TcpControl::Psh, TcpControl::Fin] {
+                    let now = Instant::from_millis(0);
+                    send(&mut s, now, &from_there(at, b"ghi", control));
+                }
+            }
+            assert_eq!(s.state, state);
+            assert_reads_and_ends(&mut s, b"abcdef");
+        }
+    }
+
+    /// What else it says still counts.
+    #[test]
+    fn test_an_ack_with_data_behind_a_fin_counts() {
+        let mut s = socket_established();
+        s.send_slice(b"xyz").unwrap();
+        recv!(s, time 0, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"xyz"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, from_there(0, b"abcdef", TcpControl::Fin));
+        send!(
+            s,
+            TcpRepr {
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..from_there(7, b"ghi", TcpControl::None)
+            }
+        );
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 3);
+        assert_reads_and_ends(&mut s, b"abcdef");
+    }
+
+    /// It was here before the FIN, behind a gap that the FIN's own segment fills.
+    #[test]
+    fn test_data_behind_a_fin_that_waited_for_it_is_not_read() {
+        // Behind the FIN; in its place, as only somebody does who lies; and over the end of the data.
+        for (at, behind) in [(7, &b"ghi"[..]), (6, &b"ghi"[..]), (4, &b"efghi"[..])] {
+            for fin_alone in [false, true] {
+                let mut s = socket_established();
+                let now = Instant::from_millis(0);
+                send(&mut s, now, &from_there(at, behind, TcpControl::None));
+                assert!(!s.assembler.is_empty());
+                if fin_alone {
+                    // A FIN before the gap is filled is not taken yet.
+                    send(&mut s, now, &from_there(6, b"", TcpControl::Fin));
+                    assert_eq!(s.state, State::Established);
+                }
+                let reply = send(&mut s, now, &from_there(0, b"abcdef", TcpControl::Fin));
+                assert_eq!(s.state, State::CloseWait);
+                // At once, as always when a gap is filled.
+                assert_eq!(reply.unwrap().ack_number, Some(REMOTE_SEQ + 1 + 7));
+                assert_reads_and_ends(&mut s, b"abcdef");
+            }
+        }
+        let mut s = socket_established();
+        send!(s, from_there(0, b"abcdef", TcpControl::None));
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &from_there(7, b"ghi", TcpControl::None),
+        );
+        send!(s, from_there(6, b"", TcpControl::Fin));
+        assert_eq!(s.state, State::CloseWait);
+        assert_reads_and_ends(&mut s, b"abcdef");
+    }
 }
