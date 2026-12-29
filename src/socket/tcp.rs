@@ -7845,15 +7845,24 @@ mod test {
 
     #[cfg(feature = "socket-tcp-cubic")]
     #[test]
-    fn test_sack_repairs_no_faster_than_the_window_allows() {
+    fn test_sack_repairs_no_faster_than_segments_arrive() {
         let mut s = socket_with_a_full_congestion_window();
-        // Only the last eight arrive. All before them has to be sent again, but not all at once.
+        // Only the last eight arrive. The window has room for forty, and the queue that has just been full has not.
         send!(s, time 100, sack_of_hundreds(0, 56, 64));
-        let first = send_all(&mut s);
-        assert!((40..52).contains(&first), "{first}");
-        // As that arrives, the rest goes.
-        send!(s, time 200, sack_of_hundreds(20, 56, 64));
-        assert_eq!(first + send_all(&mut s), 56);
+        let (mut arrived, mut sent, mut time) = (0, send_all(&mut s), 100);
+        assert_eq!(sent, 1);
+        while sent < 56 {
+            time += 100;
+            let new = sent - arrived;
+            assert!(new > 0, "it stands still after {sent}");
+            arrived = sent;
+            send!(s, time time, sack_of_hundreds(arrived, 56, 64));
+            let now = send_all(&mut s);
+            assert!(now <= new + 1, "{now} for {new}");
+            sent += now;
+        }
+        assert_eq!(sent, 56);
+        assert!(time <= 1200, "{time}");
     }
 
     #[cfg(feature = "socket-tcp-cubic")]

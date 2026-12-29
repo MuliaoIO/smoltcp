@@ -142,6 +142,50 @@ fn netsim_multiflow() {
     insta::assert_snapshot!(s);
 }
 
+/// Lines like that of a house: one queue, that the flow itself fills. How much of the line it gets then, in KiB/s, is for
+/// how it repairs what it lost there. Compiled as whoever uses it has it: with a few holes only, the receiver throws
+/// away what the queue let through.
+#[cfg(feature = "socket-tcp-cubic")]
+#[test]
+fn netsim_queue_filled_by_oneself() {
+    if smoltcp::config::ASSEMBLER_MAX_SEGMENT_COUNT < 32 {
+        return;
+    }
+    let run = |flows: u64, seed: u64, rtt, queue: usize, loss, bytes: usize| {
+        let flow = |i| FlowSpec {
+            rtt: Box::new(move |_| Duration::from_millis(rtt)),
+            loss,
+            bytes: bytes << 20,
+            seed_a_to_b: 1000 * seed + 2 * i,
+            seed_b_to_a: 1000 * seed + 2 * i + 1,
+        };
+        let mut r = run_test(TestSpec {
+            flows: (0..flows).map(flow).collect(),
+            buffer: 512 * 1024,
+            bandwidth: 36_000_000 / 8,
+            capacity: queue * 1024,
+        });
+        r.throughput /= 1024.0;
+        r.min_throughput /= 1024.0;
+        r
+    };
+    let short = run(1, 0, 20, 64, 0.0, 2).throughput;
+    assert!(short > 2000.0, "{short}");
+    let two = run(2, 0, 50, 256, 0.0, 8);
+    assert!(
+        two.min_throughput > 1200.0,
+        "{} of {}",
+        two.min_throughput,
+        two.throughput
+    );
+    // What gets lost on the way and not in the queue: a tenth less at most than what it was before.
+    let lossy = (1..=5)
+        .map(|seed| run(1, seed, 50, 256, 0.01, 8).throughput)
+        .sum::<f64>()
+        / 5.0;
+    assert!(lossy > 432.0, "{lossy}");
+}
+
 /// Per-flow workload spec. One per flow.
 struct FlowSpec {
     /// Called once per side when constructing the flow, with each side's seeded RNG.
