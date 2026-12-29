@@ -2066,6 +2066,8 @@ impl<'a> Socket<'a> {
             control = TcpControl::None;
         }
 
+        let had_fin = self.rx_fin_received;
+
         // Validate and update the state.
         match (self.state, control) {
             // RSTs are not accepted in the LISTEN state.
@@ -2409,12 +2411,17 @@ impl<'a> Socket<'a> {
             self.timer.set_for_idle(cx.now(), self.keep_alive);
         }
 
-        let payload_len = payload.len();
+        let assembler_was_empty = self.assembler.is_empty();
+
+        // Nothing is behind a FIN (RFC 9293, 3.10.7.4). All before it is here, or it would not have been taken: what
+        // still waits behind a gap says it is behind it, and would come out together with the last of the data.
+        if self.rx_fin_received {
+            self.assembler.clear();
+        }
+        let payload_len = if had_fin { 0 } else { payload.len() };
         if payload_len == 0 {
             return None;
         }
-
-        let assembler_was_empty = self.assembler.is_empty();
 
         // Try adding payload octets to the assembler.
         let Ok(contig_len) = self
