@@ -326,6 +326,53 @@ enum Timer {
 /// there has to be an end to it. What is beyond counts as not arrived.
 const SACKED_RANGES: usize = 32;
 
+/// How much may go out while losses are being repaired: as much as arrives, or a little less until what is on its way is
+/// down to the new window, and a little more once it is below (Proportional Rate Reduction, RFC 9937). The window alone
+/// would let all go at once that the losses made room for, into the queue that has just been full.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+struct Reduction {
+    /// The window there will be in the end; `ssthresh`.
+    window: usize,
+    /// What was on its way when the loss was seen; `RecoverFS`.
+    before: usize,
+    delivered: usize,
+    sent: usize,
+    /// What may go now.
+    room: usize,
+}
+
+impl Reduction {
+    /// An ACK said that `delivered` more has arrived; `advanced`: the first gap was closed, and no other loss came up.
+    fn on_ack(&mut self, delivered: usize, advanced: bool, pipe: usize, mss: usize) {
+        if delivered == 0 {
+            return;
+        }
+        self.delivered += delivered;
+        // Whole segments only.
+        self.room = if pipe > self.window {
+            // In u64: the product of two windows does not fit into 32 bits.
+            let all = (self.delivered as u64 * self.window as u64).div_ceil(self.before as u64);
+            (all as usize)
+                .saturating_sub(self.sent)
+                .next_multiple_of(mss)
+        } else {
+            let behind = self.delivered.saturating_sub(self.sent).max(delivered);
+            let room = (behind + if advanced { mss } else { 0 }).min(self.window - pipe);
+            room - room % mss
+        };
+        if self.sent == 0 {
+            self.room = self.room.max(mss);
+        }
+    }
+
+    fn on_send(&mut self, len: usize, mss: usize) {
+        self.sent += len;
+        // Options make a segment shorter: what is left of its place is no place for another. An empty ACK takes none.
+        self.room = self.room.saturating_sub(len.next_multiple_of(mss));
+    }
+}
+
 const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
 const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
 
@@ -534,6 +581,8 @@ pub struct Socket<'a> {
     rewound_from: Option<TcpSeqNumber>,
     /// When the first segment was sent again, while losses are being repaired.
     resent_at: Option<Instant>,
+    /// Only while `recover` is there, with SACK and a congestion window.
+    reduction: Option<Reduction>,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -647,6 +696,7 @@ impl<'a> Socket<'a> {
             remote_last_seq: TcpSeqNumber::default(),
             rewound_from: None,
             resent_at: None,
+            reduction: None,
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
@@ -1029,6 +1079,7 @@ impl<'a> Socket<'a> {
         self.rewound_from = None;
         self.sacked.clear();
         self.recover = None;
+        self.reduction = None;
         self.remote_last_ack = None;
         self.remote_last_win = 0;
         self.remote_win_len = 0;
@@ -1511,16 +1562,24 @@ impl<'a> Socket<'a> {
     }
 
     fn cwnd_remaining(&self) -> usize {
+        if let Some(reduction) = &self.reduction {
+            return reduction.room;
+        }
         self.congestion_controller
             .inner()
             .window()
             .saturating_sub(self.pipe())
     }
 
+    /// Number of octets that arrived behind a gap.
+    fn arrived(&self) -> usize {
+        self.sacked.iter().map(|(l, r)| *r - *l).sum()
+    }
+
     /// Number of octets thought to be on the way: all in flight, without what has arrived behind a gap and, while
     /// losses are being repaired, without what is lost and was not sent again yet (RFC 6675).
     fn pipe(&self) -> usize {
-        let arrived: usize = self.sacked.iter().map(|(l, r)| *r - *l).sum();
+        let arrived = self.arrived();
         let lost: usize = match self.recover {
             Some(_) => self.gaps().map(|(_, len)| len).sum(),
             None => 0,
@@ -2370,10 +2429,18 @@ impl<'a> Socket<'a> {
             }
 
             if self.remote_has_sack {
+                let before = self.arrived();
                 self.on_sack(&repr.sack_ranges);
+                // What was behind a gap and is acknowledged now arrived earlier.
+                let delivered = (ack_len + self.arrived()).saturating_sub(before);
+                let (pipe, mss) = (self.pipe(), self.remote_mss);
+                if let Some(reduction) = &mut self.reduction {
+                    reduction.on_ack(delivered, ack_len > 0, pipe, mss);
+                }
             }
             if self.recover.is_some_and(|recover| ack_number >= recover) {
                 self.recover = None;
+                self.reduction = None;
             }
         }
 
@@ -2403,8 +2470,7 @@ impl<'a> Socket<'a> {
 
         // More than three segments behind a gap have arrived: it is a loss, even if most of the ACKs that would have
         // said so one by one were lost themselves.
-        let arrived: usize = self.sacked.iter().map(|(l, r)| *r - *l).sum();
-        if self.recover.is_none() && arrived > 3 * self.remote_mss {
+        if self.recover.is_none() && self.arrived() > 3 * self.remote_mss {
             self.timer.set_for_fast_retransmit();
         }
 
@@ -2715,6 +2781,7 @@ impl<'a> Socket<'a> {
                 self.remote_last_seq = self.local_seq_no;
                 self.sacked.clear();
                 self.recover = None;
+                self.reduction = None;
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -2731,6 +2798,18 @@ impl<'a> Socket<'a> {
                 self.recover = Some(self.remote_last_seq);
                 self.resent = self.local_seq_no;
                 self.resent_at = None;
+                // The controller has added three segments, for the ACKs that told of the loss.
+                let window = self.congestion_controller.inner().window();
+                let window = window.saturating_sub(3 * self.remote_mss);
+                // The last that arrived told of it, and is the first that counts.
+                let last = self.arrived().min(self.remote_mss);
+                self.reduction = (self.remote_has_sack && window < in_flight).then(|| Reduction {
+                    window: window.max(2 * self.remote_mss),
+                    before: (in_flight + last).saturating_sub(self.arrived()).max(1),
+                    delivered: last,
+                    sent: 0,
+                    room: self.remote_mss,
+                });
             }
 
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
@@ -3063,6 +3142,9 @@ impl<'a> Socket<'a> {
         // carry a fake segment.
         if is_keep_alive {
             return Ok(());
+        }
+        if let Some(reduction) = &mut self.reduction {
+            reduction.on_send(repr.segment_len(), self.remote_mss);
         }
 
         // We've sent a packet successfully, so we can update the internal state now.
@@ -7597,11 +7679,80 @@ mod test {
 
     #[cfg(feature = "socket-tcp-cubic")]
     #[test]
+    fn test_sack_an_empty_ack_takes_no_room() {
+        let mut s = socket_with_a_full_congestion_window();
+        s.set_ack_delay(None);
+        send!(s, time 100, sack_of_hundreds(0, 1, 5));
+        assert_eq!(send_all(&mut s), 1);
+        // More arrives, and nothing new is there to be sent.
+        for r in 6..11 {
+            send!(s, time 110, sack_of_hundreds(0, 1, r));
+        }
+        let mut hello = sack_of_hundreds(0, 1, 11);
+        hello.payload = b"hello";
+        send!(s, time 110, hello);
+        let room = s.reduction.unwrap().room;
+        assert!(room > 0 && s.ack_to_transmit());
+        assert_eq!(send_all(&mut s), 0);
+        assert!(!s.ack_to_transmit());
+        assert_eq!(s.reduction.unwrap().room, room);
+    }
+
+    /// Down to the new window with the last of what was on its way, and never more than one for one.
+    #[test]
+    fn test_reduction_is_spread_over_all_that_arrives() {
+        for (before, window) in [(100, 70), (10, 7), (100, 50), (3, 2)] {
+            let mut reduction = Reduction {
+                window,
+                before,
+                delivered: 0,
+                sent: 0,
+                room: 0,
+            };
+            let mut pipe = before;
+            for _ in 0..before {
+                pipe -= 1;
+                reduction.on_ack(1, false, pipe, 1);
+                assert!(reduction.room <= 1);
+                pipe += reduction.room;
+                reduction.on_send(reduction.room, 1);
+            }
+            assert_eq!(pipe, window);
+        }
+        // Segments go whole: seven tenths of one is one, and the next ACKs have less for it.
+        let mut reduction = Reduction {
+            window: 70,
+            before: 100,
+            delivered: 0,
+            sent: 0,
+            room: 0,
+        };
+        let room = [90, 90, 90, 90].map(|pipe| {
+            reduction.on_ack(10, false, pipe, 10);
+            let room = reduction.room;
+            reduction.on_send(room, 10);
+            room
+        });
+        assert_eq!(room, [10, 10, 10, 0]);
+        // And nothing is squeezed in beside a segment that options made shorter.
+        reduction.on_ack(30, false, 60, 10);
+        assert_eq!(reduction.room, 10);
+        reduction.on_send(9, 10);
+        assert_eq!(reduction.room, 0);
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
     fn test_sack_first_gap_is_repaired_whatever_the_window() {
         let mut s = socket_with_a_full_congestion_window();
         send!(s, time 100, sack_of_hundreds(0, 1, 5));
         assert_eq!(send_all(&mut s), 1);
         assert_eq!(s.resent, LOCAL_SEQ + 1 + 100);
+        // The last of the four that arrived told of it, and is the first that counts (RFC 9937, 6.1).
+        assert_eq!(
+            s.reduction.map(|r| (r.before, r.delivered)),
+            Some((6100, 100))
+        );
         // The window is a third smaller from now on, and nearly all is still on the way.
         assert!(s.pipe() > s.congestion_controller.inner_mut().window());
     }
