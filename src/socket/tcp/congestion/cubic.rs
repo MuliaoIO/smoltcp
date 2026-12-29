@@ -91,7 +91,8 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
+        // One ACK often speaks for several segments: all that it acknowledges counts, not one segment of it.
+        let segment = len.min(self.cwnd);
 
         self.absorb_idle(now);
 
@@ -117,7 +118,7 @@ impl Controller for Cubic {
             self.w_est = self.cwnd as f64;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
+            // Slow start: increase `cwnd` by what was acknowledged.
             self.cwnd = self
                 .cwnd
                 .saturating_add(segment)

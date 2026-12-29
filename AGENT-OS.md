@@ -43,9 +43,55 @@ program that uses smoltcp goes by its own.
 
        git range-diff <old upstream>..<old tag> <new upstream>..<new tag>
 
+## What it is worth, and where it is slower
+
+Upstream's simulator (`tests/netsim.rs`), set as Agent OS sets smoltcp: CUBIC, `assembler-max-segment-count-32`, no
+Nagle's algorithm, `set_min_rto` at 200 ms, IP packets of 1280 octets. (IPv4 here, and IPv6 there, which leaves 20
+octets less for the data of each.) KB/s for all streams together, five runs each, upstream's commit against this branch.
+A stream is 8 MB with a window of 512 KB; 4 MB on the 10 Mbit/s line and where packets are lost at random; 2 MB and a
+window of 256 KB on the one with 100 ms. Where nothing is lost at random, packets are lost only by a queue that is full.
+
+| Mbit/s, there and back | queue | lost at random | one stream: upstream | here | | two streams: upstream | here | |
+|---|---|---|---|---|---|---|---|---|
+| 36, 20 ms | 64 KB | none | 1996 | 2485 | 1.25 times | 2905 | 3661 | 1.26 times |
+| 36, 20 ms | 256 KB | none | 2104 | 2565 | 1.22 times | 3395 | 3864 | 1.14 times |
+| 36, 20 ms | 1 MB | none | 3857 | 3950 | 1.02 times | 3638 | 4080 | 1.12 times |
+| 36, 50 ms | 64 KB | none | 1036 | 2554 | 2.47 times | 2147 | 3595 | 1.67 times |
+| 36, 50 ms | 256 KB | none | 1646 | 3014 | 1.83 times | 2456 | 3822 | 1.56 times |
+| 36, 50 ms | 1 MB | none | 3257 | 3483 | 1.07 times | 3791 | 3898 | 1.03 times |
+| 200, 20 ms | 64 KB | none | 2537 | 4591 | 1.81 times | 6116 | 11294 | 1.85 times |
+| 200, 20 ms | 256 KB | none | 13190 | 11995 | **0.91 times** | 10618 | 18002 | 1.70 times |
+| 200, 20 ms | 1 MB | none | 13190 | 15328 | 1.16 times | 17954 | 19401 | 1.08 times |
+| 200, 100 ms | 64 KB | none | 1035 | 917 | **0.89 times** | 2006 | 1807 | **0.90 times** |
+| 10, 60 ms | 64 KB | none | 514 | 708 | 1.38 times | 878 | 973 | 1.11 times |
+| 10, 60 ms | 256 KB | none | 522 | 696 | 1.33 times | 909 | 1064 | 1.17 times |
+| 36, 50 ms | 1 MB | 0.1% | 1617 | 1998 | 1.24 times | 2879 | 3075 | 1.07 times |
+| 36, 50 ms | 1 MB | 1% | 348 | 433 | 1.24 times | 650 | 815 | 1.25 times |
+
+**Three of the 28 are slower than upstream.** More is dropped there, by the queue being full:
+
+| line | against upstream | dropped with upstream | dropped here |
+|---|---|---|---|
+| 200 Mbit/s, 100 ms, a queue of 64 KB, one stream | 0.89 times | 0.0% | 1.9% |
+| 200 Mbit/s, 100 ms, a queue of 64 KB, two streams | 0.90 times | 0.2% | 2.0% |
+| 200 Mbit/s, 20 ms, a queue of 256 KB, one stream | 0.91 times | 0.0% | 0.3% |
+
+The runs of one line differ. The slowest of all against upstream's of the same number had 0.75 times as much:
+200 Mbit/s, 100 ms, a queue of 64 KB, two streams.
+
+It is a simulator: no line of the real world has been measured for this table.
+
 ## What is changed, and why
 
 Where upstream has an issue about it, its number is given. "RED" says which tests fail when that is taken out again.
 
 | Where | What | Why | RED |
 |---|---|---|---|
+| `tcp/congestion/cubic.rs`, `on_ack` | the window grows by all that an ACK acknowledges, not by one segment of it | one ACK often speaks for several segments, and the window opened many times more slowly then (upstream issue 1275) | `one_ack_for_many_segments_counts_like_many_acks`, `slow_start_works` |
+| `tcp.rs`, `gap_to_resend`, `recover`, `resent` | after a loss, the next missing segment goes out for each ACK that goes only part of the way (RFC 6582) | it waited for three more ACKs, or for the timer | `test_without_sack_each_partial_ack_repairs_the_next` |
+| `tcp.rs`, `gap_to_resend` | a fast retransmit sends what was sent before and nothing else, and a FIN alone too | it sent octets for which the other end may have no room (upstream issue 1234), and lost a FIN that was alone for good (upstream issue 1276) | `test_fast_retransmit_sends_nothing_new`, `test_fast_retransmit_of_a_fin_alone` |
+| `tcp.rs`, `on_sack` | what the other end says it has (SACK, RFC 2018) is kept: sorted, apart, in flight, 32 ranges at most | upstream sends SACK and takes no notice of it (upstream issues 256, 1275). Whoever is there may say anything, and as much of it as he likes | `test_sack_ranges_are_kept_sorted_and_apart`, `test_sack_of_what_is_not_in_flight_is_ignored`, `test_sack_keeps_the_nearest_ranges_when_there_are_too_many`, `test_sack_from_somebody_who_lies` |
+| `tcp.rs`, `gaps`, `gap_to_resend` | all that is missing is sent again in one round, each segment once (RFC 6675) | it was one segment for each round trip | `test_sack_repairs_every_gap_in_one_round`, `test_sack_first_gap_is_repaired_whatever_the_window`, `tests/netsim.rs` |
+| `tcp.rs`, `pipe`, and no `on_dup_ack` with SACK | what arrived and what is lost is not counted as on the way | otherwise the window is full of what is no longer there, or counts it twice | `test_sack_what_arrived_makes_room_in_the_window`, `test_sack_repairs_no_faster_than_the_window_allows`, `test_sack_window_is_not_made_larger_for_what_arrived` |
+| `tcp.rs`, `process` | more than three segments behind a gap are a loss, whatever the number of ACKs | ACKs get lost too | `test_sack_one_ack_is_enough_to_see_a_loss` |
+| `tcp.rs`, `dispatch` when the timer runs out, and `reset` | forgets what the other end said it has | it may throw that away (RFC 2018, 8) | `test_sack_is_forgotten_when_the_timer_runs_out`, `test_sack_does_not_outlive_the_connection` |
