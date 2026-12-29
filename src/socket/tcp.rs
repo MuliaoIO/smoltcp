@@ -7465,6 +7465,33 @@ mod test {
     }
 
     #[test]
+    fn test_sack_what_is_on_its_way_is_not_sent_again() {
+        let mut s = socket_with_ten_segments_sent();
+        s.rtte.srtt = 100;
+        send!(s, time 1100, sack(0, &[(1, 5)]));
+        recv!(s, time 1100, [segment(0)]);
+        // That was too soon to be the one sent just now: the first came late, and so may the others.
+        send!(s, time 1101, sack(5, &[]));
+        recv_nothing!(s, time 1101);
+    }
+
+    #[test]
+    fn test_sack_an_ack_that_knows_of_no_gap_tells_of_no_loss() {
+        let mut s = socket_with_ten_segments_sent();
+        for _ in 0..5 {
+            send!(s, time 1100, sack(0, &[]));
+        }
+        recv_nothing!(s, time 1100);
+        // From one without SACK it does.
+        s.remote_has_sack = false;
+        s.local_rx_dup_acks = 0;
+        for _ in 0..3 {
+            send!(s, time 1100, sack(0, &[]));
+        }
+        recv!(s, time 1100, [segment(0)]);
+    }
+
+    #[test]
     fn test_sack_what_arrived_makes_room_in_the_window() {
         let mut s = socket_with_ten_segments_sent();
         assert_eq!(s.pipe(), 30);
@@ -7692,6 +7719,8 @@ mod test {
     fn test_fast_retransmit_of_a_fin_alone() {
         for sent_with_data in [true, false] {
             let mut s = socket_with_ten_segments_sent();
+            // With SACK, ACKs like these would tell of no loss.
+            s.remote_has_sack = false;
             s.close();
             let fin = TcpRepr {
                 control: TcpControl::Fin,
