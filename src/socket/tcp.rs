@@ -585,6 +585,8 @@ pub struct Socket<'a> {
     resent_at: Option<Instant>,
     /// All that is missing up to `recover` is lost, also what nothing has arrived behind.
     tail_lost: bool,
+    /// How far had been sent when all that was missing had been sent again.
+    round: Option<TcpSeqNumber>,
     /// Only while `recover` is there, with SACK and a congestion window.
     reduction: Option<Reduction>,
     /// The last acknowledgement number sent.
@@ -701,6 +703,7 @@ impl<'a> Socket<'a> {
             rewound_from: None,
             resent_at: None,
             tail_lost: false,
+            round: None,
             reduction: None,
             remote_last_ack: None,
             remote_last_win: 0,
@@ -1621,15 +1624,34 @@ impl<'a> Socket<'a> {
             })
     }
 
-    /// Whether an ACK of new data, while losses are being repaired, tells of more that is lost. What was sent later
-    /// has arrived, and what was sent earlier has not: it will not come (RFC 8985, without a time for each segment).
-    fn more_is_lost(&mut self, now: Instant) -> bool {
+    /// Whether an ACK, while losses are being repaired, tells of more that is lost. What was sent later has arrived, and
+    /// what was sent earlier has not: it will not come (RFC 8985, without a time for each segment).
+    fn more_is_lost(&mut self, now: Instant, advanced: bool) -> bool {
         // The first segment, sent again after all the others, has arrived. If it is too soon for that, it was the one
         // sent before, late, and tells nothing.
         let half = Duration::from_millis(self.rtte.srtt as u64 / 2);
-        let first = !self.tail_lost && self.resent_at.is_some_and(|at| now >= at + half);
-        self.tail_lost |= first;
-        first && self.gaps().next().is_some()
+        if advanced && !self.tail_lost && self.resent_at.is_some_and(|at| now >= at + half) {
+            self.tail_lost = true;
+            // If there is no such tail, nothing more is sent again, and the round that is on its way still counts.
+            if self.gaps().next().is_some() {
+                self.round = None;
+                return true;
+            }
+        }
+        // All that was missing had been sent again, and more than three segments that were sent after that have arrived.
+        // What is missing still was lost once more.
+        let Some(round) = self.round else {
+            return false;
+        };
+        let after = |(l, r): &(TcpSeqNumber, TcpSeqNumber)| {
+            if *r > round { *r - (*l).max(round) } else { 0 }
+        };
+        let again = self.sacked.iter().map(after).sum::<usize>() > 3 * self.remote_mss;
+        if again {
+            self.resent = self.local_seq_no;
+            self.round = None;
+        }
+        again
     }
 
     /// What to send again now, while losses are being repaired.
@@ -2462,7 +2484,7 @@ impl<'a> Socket<'a> {
                 self.on_sack(&repr.sack_ranges);
                 // What was behind a gap and is acknowledged now arrived earlier.
                 let delivered = (ack_len + self.arrived()).saturating_sub(before);
-                let more = self.recover.is_some() && ack_len > 0 && self.more_is_lost(cx.now());
+                let more = self.recover.is_some() && self.more_is_lost(cx.now(), ack_len > 0);
                 let (pipe, mss) = (self.pipe(), self.remote_mss);
                 if let Some(reduction) = &mut self.reduction {
                     reduction.on_ack(delivered, ack_len > 0 && !more, pipe, mss);
@@ -2850,6 +2872,7 @@ impl<'a> Socket<'a> {
                 self.resent = self.local_seq_no;
                 self.resent_at = None;
                 self.tail_lost = false;
+                self.round = None;
                 // The controller has added three segments, for the ACKs that told of the loss.
                 let window = self.congestion_controller.inner().window();
                 let window = window.saturating_sub(3 * self.remote_mss);
@@ -3166,6 +3189,9 @@ impl<'a> Socket<'a> {
         if let Some(at) = resending {
             self.resent = at + repr.segment_len();
             self.resent_at.get_or_insert(cx.now());
+            if self.gaps().next().is_none() {
+                self.round = Some(self.remote_last_seq);
+            }
         }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
