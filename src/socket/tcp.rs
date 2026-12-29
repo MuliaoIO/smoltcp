@@ -2347,8 +2347,9 @@ impl<'a> Socket<'a> {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
                     self.tuple = None;
-                } else if ack_len == 0 {
-                    // Duplicate ACK; our FIN has not been acknowledged.
+                } else if ack_len == 0 && self.tx_buffer.is_empty() {
+                    // Duplicate ACK; our FIN has not been acknowledged. With data in front of it, that is an ACK like
+                    // any other: it may open the window, or tell what is lost.
                     // Per RFC 9293 (3.10.7.4), send a challenge ACK.
                     return self.challenge_ack_reply(cx, ip_repr, repr);
                 }
