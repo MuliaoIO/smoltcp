@@ -322,6 +322,10 @@ enum Timer {
     },
 }
 
+/// Of how many ranges that arrived behind a gap the sender keeps account. The other end says which these are, so
+/// there has to be an end to it. What is beyond counts as not arrived.
+const SACKED_RANGES: usize = 32;
+
 const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
 const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
 
@@ -552,8 +556,12 @@ pub struct Socket<'a> {
     /// The number of packets received directly after
     /// each other which have the same ACK number.
     local_rx_dup_acks: u8,
-    /// If a fast retransmit needs to occur
-    pending_fast_retransmit: bool,
+    /// What the other end has said it has beyond the first gap (RFC 2018): sorted, apart, and all of it in flight.
+    sacked: heapless::Vec<(TcpSeqNumber, TcpSeqNumber), SACKED_RANGES>,
+    /// Set while losses are being repaired: the highest sequence number sent when the first was noticed.
+    recover: Option<TcpSeqNumber>,
+    /// While losses are being repaired: what is missing before this was sent again already.
+    resent: TcpSeqNumber,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -644,7 +652,9 @@ impl<'a> Socket<'a> {
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
-            pending_fast_retransmit: false,
+            sacked: heapless::Vec::new(),
+            recover: None,
+            resent: TcpSeqNumber::default(),
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1010,6 +1020,8 @@ impl<'a> Socket<'a> {
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
+        self.sacked.clear();
+        self.recover = None;
         self.remote_last_ack = None;
         self.remote_last_win = 0;
         self.remote_win_len = 0;
@@ -1495,7 +1507,71 @@ impl<'a> Socket<'a> {
         self.congestion_controller
             .inner()
             .window()
-            .saturating_sub(self.flight_size())
+            .saturating_sub(self.pipe())
+    }
+
+    /// Number of octets thought to be on the way: all in flight, without what has arrived behind a gap and, while
+    /// losses are being repaired, without what is lost and was not sent again yet (RFC 6675).
+    fn pipe(&self) -> usize {
+        let arrived: usize = self.sacked.iter().map(|(l, r)| *r - *l).sum();
+        let lost: usize = match self.recover {
+            Some(_) => self.gaps().map(|(_, len)| len).sum(),
+            None => 0,
+        };
+        self.flight_size().saturating_sub(arrived + lost)
+    }
+
+    /// What is missing before the last range that arrived, and was not sent again yet.
+    fn gaps(&self) -> impl Iterator<Item = (TcpSeqNumber, usize)> + '_ {
+        let mut at = self.local_seq_no.max(self.resent);
+        self.sacked.iter().filter_map(move |(l, r)| {
+            let gap = (at < *l).then(|| (at, *l - at));
+            at = at.max(*r);
+            gap
+        })
+    }
+
+    /// What to send again now, while losses are being repaired.
+    fn gap_to_resend(&self) -> Option<(TcpSeqNumber, usize)> {
+        self.recover?;
+        if let Some((at, len)) = self.gaps().next() {
+            // The first always goes, even if congestion checks would disallow it: nothing moves on without it.
+            return (at == self.local_seq_no || self.cwnd_remaining() > 0).then_some((at, len));
+        }
+        // Without word of what arrived, only the first segment is known to be missing; the next one is when an ACK
+        // comes that goes past this one and not to the end (RFC 6582). In flight may be a FIN and no data.
+        (self.resent <= self.local_seq_no && self.flight_size() > 0)
+            .then(|| (self.local_seq_no, self.flight_size()))
+    }
+
+    /// Take in what a segment says of data that arrived behind a gap.
+    fn on_sack(&mut self, ranges: &[Option<(u32, u32)>]) {
+        let (first, last) = (self.local_seq_no, self.remote_last_seq);
+        self.sacked.retain(|(_, r)| *r > first);
+        if let Some((l, _)) = self.sacked.first_mut() {
+            *l = first.max(*l);
+        }
+        for (l, r) in ranges.iter().flatten() {
+            let (mut l, mut r) = (TcpSeqNumber(*l as i32), TcpSeqNumber(*r as i32));
+            // Only of what is in flight, whatever the other end says.
+            if l < first || l >= last || r <= l || r > last {
+                continue;
+            }
+            self.sacked.retain(|(a, b)| {
+                let apart = *b < l || *a > r;
+                if !apart {
+                    l = l.min(*a);
+                    r = r.max(*b);
+                }
+                apart
+            });
+            let at = self.sacked.iter().take_while(|(a, _)| *a < l).count();
+            // With no place left the farthest goes: gaps are repaired from the front.
+            if self.sacked.is_full() && at < SACKED_RANGES {
+                self.sacked.pop();
+            }
+            let _ = self.sacked.insert(at, (l, r));
+        }
     }
 
     /// Return the amount of octets queued in the receive buffer. This value can be larger than
@@ -2206,18 +2282,22 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    if self.local_rx_dup_acks == 3 && self.recover.is_none() {
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
 
                     // Notify of duplicate ACK
-                    let in_flight = self.flight_size();
-                    self.congestion_controller.inner_mut().on_dup_ack(
-                        cx.now(),
-                        self.remote_mss,
-                        in_flight,
-                    );
+                    // With SACK, what arrived is not counted as on the way any more, and the window need not be
+                    // made larger for it as well.
+                    if !self.remote_has_sack {
+                        let in_flight = self.flight_size();
+                        self.congestion_controller.inner_mut().on_dup_ack(
+                            cx.now(),
+                            self.remote_mss,
+                            in_flight,
+                        );
+                    }
                 }
 
                 // No duplicate ACK means we reset the duplicate ACK count
@@ -2253,6 +2333,13 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
+
+            if self.remote_has_sack {
+                self.on_sack(&repr.sack_ranges);
+            }
+            if self.recover.is_some_and(|recover| ack_number >= recover) {
+                self.recover = None;
+            }
         }
 
         // update last remote tsval
@@ -2277,6 +2364,13 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
             _ => {}
+        }
+
+        // More than three segments behind a gap have arrived: it is a loss, even if most of the ACKs that would have
+        // said so one by one were lost themselves.
+        let arrived: usize = self.sacked.iter().map(|(l, r)| *r - *l).sum();
+        if self.recover.is_none() && arrived > 3 * self.remote_mss {
+            self.timer.set_for_fast_retransmit();
         }
 
         // start/stop the Zero Window Probe timer.
@@ -2390,7 +2484,7 @@ impl<'a> Socket<'a> {
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         // Fast retransmits should always send, even if later congestion checks would disallow
-        if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
+        if self.gap_to_resend().is_some() {
             return true;
         }
 
@@ -2574,11 +2668,13 @@ impl<'a> Socket<'a> {
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
                 self.remote_last_seq = self.local_seq_no;
+                self.sacked.clear();
+                self.recover = None;
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
             } else {
-                // If a fast rentrasmit timer expired, we should resend only the earliest unAcked segment
+                // If a fast rentrasmit timer expired, we should resend only what is known to be missing
                 net_debug!("retransmitting for fast-retransmit");
 
                 // Inform the congestion controller that we're doing a fast retransmit and should enter the fast recovery state
@@ -2587,7 +2683,8 @@ impl<'a> Socket<'a> {
                     .inner_mut()
                     .on_loss(cx.now(), in_flight);
 
-                self.pending_fast_retransmit = true;
+                self.recover = Some(self.remote_last_seq);
+                self.resent = self.local_seq_no;
             }
 
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
@@ -2670,6 +2767,7 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        let mut resending = None;
 
         #[cfg_attr(
             not(feature = "segmentation-offload"),
@@ -2726,12 +2824,13 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
-                    let size = effective_mss.min(self.tx_buffer.len());
-                    repr.seq_number = self.local_seq_no;
-                    repr.payload = self.tx_buffer.get_allocated(0, size);
+                let offset = if let Some((at, len)) = self.gap_to_resend() {
+                    let offset = at - self.local_seq_no;
+                    repr.seq_number = at;
+                    repr.payload = self.tx_buffer.get_allocated(offset, effective_mss.min(len));
+                    resending = Some(at);
 
-                    0
+                    offset
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
                     let win_right_edge = self.local_seq_no + self.remote_win_len;
@@ -2884,7 +2983,9 @@ impl<'a> Socket<'a> {
         emit(cx, packet_meta, (ip_repr, repr))?;
 
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
-        self.pending_fast_retransmit = false;
+        if let Some(at) = resending {
+            self.resent = at + repr.segment_len();
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -7234,6 +7335,7 @@ mod test {
         recv_nothing!(s, time 1200);
         send!(s, time 1200, sack(10, &[]));
         recv_nothing!(s, time 1200);
+        assert!(s.sacked.is_empty() && s.recover.is_none());
     }
 
     #[test]
@@ -7265,6 +7367,22 @@ mod test {
             payload: &b"012"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[test]
+    fn test_sack_what_arrived_makes_room_in_the_window() {
+        let mut s = socket_with_ten_segments_sent();
+        assert_eq!(s.pipe(), 30);
+        send!(s, time 1100, sack(0, &[(2, 4)]));
+        assert_eq!(s.pipe(), 24);
+        // 0 and 1 are known to be lost now, and 6 not yet: only what is beyond a gap says so.
+        send!(s, time 1100, sack(0, &[(2, 6)]));
+        assert_eq!(s.pipe(), 18);
+        recv!(s, time 1100, Ok(segment(0)));
+        assert_eq!(s.pipe(), 15);
+        recv!(s, time 1100, Ok(segment(1)));
+        assert_eq!(s.pipe(), 18);
+        recv_nothing!(s, time 1100);
     }
 
     /// 64 segments of a hundred octets are on the way, and the congestion window is as large.
@@ -7334,6 +7452,17 @@ mod test {
 
     #[cfg(feature = "socket-tcp-cubic")]
     #[test]
+    fn test_sack_first_gap_is_repaired_whatever_the_window() {
+        let mut s = socket_with_a_full_congestion_window();
+        send!(s, time 100, sack_of_hundreds(0, 1, 5));
+        assert_eq!(send_all(&mut s), 1);
+        assert_eq!(s.resent, LOCAL_SEQ + 1 + 100);
+        // The window is a third smaller from now on, and nearly all is still on the way.
+        assert!(s.pipe() > s.congestion_controller.inner_mut().window());
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
     fn test_sack_window_is_not_made_larger_for_what_arrived() {
         let mut s = socket_with_a_full_congestion_window();
         send!(s, time 100, sack_of_hundreds(0, 1, 5));
@@ -7343,6 +7472,86 @@ mod test {
             send!(s, time 100, sack_of_hundreds(0, 1, arrived));
         }
         assert_eq!(s.congestion_controller.inner_mut().window(), window);
+    }
+
+    #[test]
+    fn test_sack_of_what_is_not_in_flight_is_ignored() {
+        let nothing: (TcpSeqNumber, TcpSeqNumber) = (LOCAL_SEQ + 1, LOCAL_SEQ + 1 + 30);
+        let (first, last) = (nothing.0.0 as u32, nothing.1.0 as u32);
+        for (l, r) in [
+            (last, last + 3),
+            (last - 3, last + 1),
+            (first.wrapping_sub(3), first + 3),
+            (first + 6, first + 3),
+            (first + 3, first + 3),
+            (first.wrapping_add(i32::MAX as u32), first.wrapping_sub(2)),
+            (first + 3, first.wrapping_add(1 << 31)),
+        ] {
+            let mut s = socket_with_ten_segments_sent();
+            for _ in 0..2 {
+                let ack = TcpRepr {
+                    sack_ranges: [Some((l, r)); 3],
+                    ..sack(0, &[])
+                };
+                send!(s, time 1100, ack);
+                assert!(s.sacked.is_empty(), "{l} {r}: {:?}", s.sacked);
+            }
+        }
+        // Nor from somebody who never agreed on it.
+        let mut s = socket_with_ten_segments_sent();
+        s.remote_has_sack = false;
+        send!(s, time 1100, sack(0, &[(1, 9)]));
+        assert!(s.sacked.is_empty());
+    }
+
+    #[test]
+    fn test_sack_ranges_are_kept_sorted_and_apart() {
+        let mut s = socket_with_ten_segments_sent();
+        let kept = |s: &TestSocket| -> Vec<_> {
+            let at = |q: TcpSeqNumber| (q - (LOCAL_SEQ + 1)) / 3;
+            s.sacked.iter().map(|(l, r)| (at(*l), at(*r))).collect()
+        };
+        s.socket
+            .on_sack(&sack(0, &[(7, 8), (3, 4), (5, 6)]).sack_ranges);
+        assert_eq!(kept(&s), [(3, 4), (5, 6), (7, 8)]);
+        s.socket.on_sack(&sack(0, &[(4, 5), (1, 2)]).sack_ranges);
+        assert_eq!(kept(&s), [(1, 2), (3, 6), (7, 8)]);
+        s.socket.on_sack(&sack(0, &[(2, 9)]).sack_ranges);
+        assert_eq!(kept(&s), [(1, 9)]);
+        send!(s, time 1100, sack(5, &[]));
+        assert_eq!(kept(&s), [(5, 9)]);
+    }
+
+    #[test]
+    fn test_sack_keeps_the_nearest_ranges_when_there_are_too_many() {
+        let mut s = socket_established_with_buffer_sizes(1000, 64);
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+        s.remote_win_len = 1000;
+        s.send_slice(&[7; 1000]).unwrap();
+        while s.flight_size() < 1000 {
+            assert_eq!(
+                s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<_, ()>(())),
+                Ok(())
+            );
+        }
+        let first = (LOCAL_SEQ + 1).0 as u32;
+        // An octet here and there, the farthest first.
+        for i in (1..500).rev() {
+            s.socket
+                .on_sack(&[Some((first + 2 * i, first + 2 * i + 1))]);
+        }
+        assert_eq!(s.sacked.len(), SACKED_RANGES);
+        assert_eq!(s.sacked[0].0, LOCAL_SEQ + 1 + 2);
+        assert_eq!(
+            s.sacked[SACKED_RANGES - 1].0,
+            LOCAL_SEQ + 1 + 2 * SACKED_RANGES
+        );
+        s.socket.on_sack(&[Some((first + 900, first + 901))]);
+        assert_eq!(
+            s.sacked[SACKED_RANGES - 1].0,
+            LOCAL_SEQ + 1 + 2 * SACKED_RANGES
+        );
     }
 
     #[test]
@@ -7357,6 +7566,16 @@ mod test {
         recv_nothing!(s, time 3000);
         send!(s, time 3100, sack(1, &[]));
         recv_nothing!(s, time 3100);
+    }
+
+    #[test]
+    fn test_sack_does_not_outlive_the_connection() {
+        let mut s = socket_with_ten_segments_sent();
+        send!(s, time 1100, sack(0, &[(1, 5)]));
+        recv!(s, time 1100, [segment(0)]);
+        assert!(!s.sacked.is_empty() && s.recover.is_some());
+        s.socket.reset();
+        assert!(s.sacked.is_empty() && s.recover.is_none());
     }
 
     #[test]
@@ -7424,6 +7643,98 @@ mod test {
         }
         // The other end has no room for "def".
         recv!(s, time 1100, [first]);
+    }
+
+    /// Whatever the other end says: no panic, what is kept of it stays bounded and in flight, and only what was
+    /// queued is sent, from where it is said to be.
+    #[test]
+    fn test_sack_from_somebody_who_lies() {
+        use rand::{Rng, SeedableRng};
+        const DATA: usize = 1000;
+        for seed in 0..300 {
+            let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+            let mut s = socket_established_with_buffer_sizes(DATA, 64);
+            #[cfg(feature = "socket-tcp-cubic")]
+            s.set_congestion_control(CongestionControl::Cubic);
+            s.remote_mss = 50;
+            s.remote_has_sack = true;
+            s.remote_win_len = DATA;
+            // So that the numbers go past their end on the way.
+            let start = TcpSeqNumber(i32::MAX - 100);
+            (s.local_seq_no, s.remote_last_seq) = (start, start);
+            let (mut queued, mut now) = (0usize, 0);
+            for _ in 0..300 {
+                while s.can_send() && rng.gen_bool(0.9) {
+                    let octet = (queued % 251) as u8;
+                    s.send_slice(&[octet]).unwrap();
+                    queued += 1;
+                }
+                if queued > 3000 {
+                    s.close();
+                }
+                now += rng.gen_range(0..300);
+                s.cx.set_now(Instant::from_millis(now));
+                for _ in 0..rng.gen_range(0..30) {
+                    let mut went = false;
+                    let r = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                        went = true;
+                        for (i, octet) in repr.payload.iter().enumerate() {
+                            assert_eq!(*octet as usize, (repr.seq_number + i - start) % 251);
+                        }
+                        Ok::<_, ()>(())
+                    });
+                    assert_eq!(r, Ok(()));
+                    if !went {
+                        break;
+                    }
+                }
+                let flight = s.flight_size();
+                let near = |rng: &mut rand_chacha::ChaCha20Rng| match rng.gen_range(0..10) {
+                    0 => rng.r#gen::<u32>(),
+                    1 => (s.local_seq_no.0 as u32).wrapping_sub(rng.gen_range(0..100)),
+                    _ => {
+                        (s.local_seq_no.0 as u32).wrapping_add(rng.gen_range(0..flight as u32 + 5))
+                    }
+                };
+                let mut sack_ranges = [None; 3];
+                for range in &mut sack_ranges {
+                    if rng.gen_bool(0.7) {
+                        *range = Some((near(&mut rng), near(&mut rng)));
+                    }
+                }
+                // Only of what was sent: more than that is taken for sent too, here as upstream (their issue 1231).
+                let acked = if rng.gen_bool(0.2) {
+                    rng.gen_range(0..=flight)
+                } else {
+                    0
+                };
+                let ack = TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(s.local_seq_no + acked),
+                    window_len: if rng.gen_bool(0.1) {
+                        rng.gen_range(0..60)
+                    } else {
+                        DATA as u16
+                    },
+                    sack_ranges,
+                    ..SEND_TEMPL
+                };
+                if s.state == State::Closed {
+                    break;
+                }
+                send(&mut s, Instant::from_millis(now), &ack);
+
+                let mut at = s.local_seq_no;
+                for (l, r) in &s.sacked {
+                    assert!(
+                        *l >= at && r > l && *r <= s.remote_last_seq,
+                        "{:?}",
+                        s.sacked
+                    );
+                    at = *r;
+                }
+            }
+        }
     }
 
     #[test]
