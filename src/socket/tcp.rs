@@ -581,6 +581,8 @@ pub struct Socket<'a> {
     rewound_from: Option<TcpSeqNumber>,
     /// When the first segment was sent again, while losses are being repaired.
     resent_at: Option<Instant>,
+    /// All that is missing up to `recover` is lost, also what nothing has arrived behind.
+    tail_lost: bool,
     /// Only while `recover` is there, with SACK and a congestion window.
     reduction: Option<Reduction>,
     /// The last acknowledgement number sent.
@@ -696,6 +698,7 @@ impl<'a> Socket<'a> {
             remote_last_seq: TcpSeqNumber::default(),
             rewound_from: None,
             resent_at: None,
+            tail_lost: false,
             reduction: None,
             remote_last_ack: None,
             remote_last_win: 0,
@@ -1593,14 +1596,34 @@ impl<'a> Socket<'a> {
         self.rewound_from.unwrap_or(self.remote_last_seq)
     }
 
-    /// What is missing before the last range that arrived, and was not sent again yet.
+    /// What is missing before the last range that arrived, or before `recover` if that is lost, and was not sent again
+    /// yet.
     fn gaps(&self) -> impl Iterator<Item = (TcpSeqNumber, usize)> + '_ {
         let mut at = self.local_seq_no.max(self.resent);
-        self.sacked.iter().filter_map(move |(l, r)| {
-            let gap = (at < *l).then(|| (at, *l - at));
-            at = at.max(*r);
-            gap
-        })
+        let end = self
+            .recover
+            .filter(|_| self.tail_lost)
+            .map(|end| (end, end));
+        self.sacked
+            .iter()
+            .copied()
+            .chain(end)
+            .filter_map(move |(l, r)| {
+                let gap = (at < l).then(|| (at, l - at));
+                at = at.max(r);
+                gap
+            })
+    }
+
+    /// Whether an ACK of new data, while losses are being repaired, tells of more that is lost. What was sent later
+    /// has arrived, and what was sent earlier has not: it will not come (RFC 8985, without a time for each segment).
+    fn more_is_lost(&mut self, now: Instant) -> bool {
+        // The first segment, sent again after all the others, has arrived. If it is too soon for that, it was the one
+        // sent before, late, and tells nothing.
+        let half = Duration::from_millis(self.rtte.srtt as u64 / 2);
+        let first = !self.tail_lost && self.resent_at.is_some_and(|at| now >= at + half);
+        self.tail_lost |= first;
+        first && self.gaps().next().is_some()
     }
 
     /// What to send again now, while losses are being repaired.
@@ -2433,9 +2456,10 @@ impl<'a> Socket<'a> {
                 self.on_sack(&repr.sack_ranges);
                 // What was behind a gap and is acknowledged now arrived earlier.
                 let delivered = (ack_len + self.arrived()).saturating_sub(before);
+                let more = self.recover.is_some() && ack_len > 0 && self.more_is_lost(cx.now());
                 let (pipe, mss) = (self.pipe(), self.remote_mss);
                 if let Some(reduction) = &mut self.reduction {
-                    reduction.on_ack(delivered, ack_len > 0, pipe, mss);
+                    reduction.on_ack(delivered, ack_len > 0 && !more, pipe, mss);
                 }
             }
             if self.recover.is_some_and(|recover| ack_number >= recover) {
@@ -2798,6 +2822,7 @@ impl<'a> Socket<'a> {
                 self.recover = Some(self.remote_last_seq);
                 self.resent = self.local_seq_no;
                 self.resent_at = None;
+                self.tail_lost = false;
                 // The controller has added three segments, for the ACKs that told of the loss.
                 let window = self.congestion_controller.inner().window();
                 let window = window.saturating_sub(3 * self.remote_mss);
