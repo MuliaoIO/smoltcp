@@ -7858,6 +7858,18 @@ mod test {
     }
 
     #[test]
+    fn test_sack_a_lost_tail_is_repaired_without_the_timer() {
+        let mut s = socket_with_ten_segments_sent();
+        s.rtte.srtt = 100;
+        send!(s, time 1100, sack(0, &[(1, 5)]));
+        recv!(s, time 1100, [segment(0)]);
+        // The one that was sent last has arrived, and five that were sent before it have not.
+        send!(s, time 1200, sack(5, &[]));
+        recv!(s, time 1200, [segment(5), segment(6), segment(7), segment(8), segment(9)]);
+        recv_nothing!(s, time 1200);
+    }
+
+    #[test]
     fn test_sack_what_arrived_makes_room_in_the_window() {
         let mut s = socket_with_ten_segments_sent();
         assert_eq!(s.pipe(), 30);
