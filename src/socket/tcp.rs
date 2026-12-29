@@ -532,6 +532,8 @@ pub struct Socket<'a> {
     /// The last sequence number sent.
     /// I.e. in an idle socket, local_seq_no+tx_buffer.len().
     remote_last_seq: TcpSeqNumber,
+    /// How far was sent before the timer had all of it sent again, until that is reached once more.
+    rewound_from: Option<TcpSeqNumber>,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -643,6 +645,7 @@ impl<'a> Socket<'a> {
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
+            rewound_from: None,
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
@@ -1022,6 +1025,7 @@ impl<'a> Socket<'a> {
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
+        self.rewound_from = None;
         self.sacked.clear();
         self.recover = None;
         self.remote_last_ack = None;
@@ -1527,6 +1531,12 @@ impl<'a> Socket<'a> {
         self.flight_size().saturating_sub(arrived + lost)
     }
 
+    /// What an empty ACK has to carry. `remote_last_seq` goes back when the timer runs out, and what is there may have
+    /// arrived long ago: then the ACK is out of the other end's window, and dropped. If both ends send that, for ever.
+    fn highest_sent(&self) -> TcpSeqNumber {
+        self.rewound_from.unwrap_or(self.remote_last_seq)
+    }
+
     /// What is missing before the last range that arrived, and was not sent again yet.
     fn gaps(&self) -> impl Iterator<Item = (TcpSeqNumber, usize)> + '_ {
         let mut at = self.local_seq_no.max(self.resent);
@@ -1657,7 +1667,7 @@ impl<'a> Socket<'a> {
         // [...] an empty acknowledgment segment containing the current send-sequence number
         // and an acknowledgment indicating the next sequence number expected
         // to be received.
-        reply_repr.seq_number = self.remote_last_seq;
+        reply_repr.seq_number = self.highest_sent();
         reply_repr.ack_number = Some(self.remote_seq_no + self.rx_buffer.len());
         self.remote_last_ack = reply_repr.ack_number;
 
@@ -2698,6 +2708,7 @@ impl<'a> Socket<'a> {
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
+                self.rewound_from = Some(self.highest_sent());
                 self.remote_last_seq = self.local_seq_no;
                 self.sacked.clear();
                 self.recover = None;
@@ -2972,6 +2983,9 @@ impl<'a> Socket<'a> {
             is_keep_alive = true;
         } else {
             is_keep_alive = false;
+            if repr.is_empty() {
+                repr.seq_number = self.highest_sent();
+            }
         }
 
         // Trace a summary of what will be sent.
@@ -3049,9 +3063,13 @@ impl<'a> Socket<'a> {
         // We've sent a packet successfully, so we can update the internal state now.
         // Use max() so a fast-retransmit segment (whose seq_number is local_seq_no, well
         // behind the current frontier) doesn't rewind the tracked "highest sent" sequence.
-        self.remote_last_seq = self
-            .remote_last_seq
-            .max(repr.seq_number + repr.segment_len());
+        // An empty ACK is no part of that: it may be ahead.
+        if repr.segment_len() > 0 {
+            self.remote_last_seq = self
+                .remote_last_seq
+                .max(repr.seq_number + repr.segment_len());
+            self.rewound_from = self.rewound_from.filter(|h| *h > self.remote_last_seq);
+        }
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = Self::window_len_in_bytes(&repr, self.remote_win_shift);
 
@@ -11362,6 +11380,11 @@ mod test {
         }));
         send!(s, time 3000, from_there(3, 256, b"def"));
         recv!(s, time 3000, [empty(33, 6)]);
+
+        recv_nothing!(s, time 3000);
+        s.rewound_from = Some(LOCAL_SEQ);
+        s.socket.reset();
+        assert_eq!(s.rewound_from, None);
     }
 
     /// The other end has filled our window, and a segment of it was lost. What it acknowledges still counts.
