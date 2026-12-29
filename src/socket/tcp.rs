@@ -6514,6 +6514,51 @@ mod test {
     }
 
     #[test]
+    fn test_last_ack_goes_on_when_the_window_opens_again() {
+        let mut s = socket_close_wait();
+        let there = |ack, window_len| TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + ack),
+            window_len,
+            ..SEND_TEMPL
+        };
+        let here = |at, control, payload| TcpRepr {
+            control,
+            seq_number: LOCAL_SEQ + 1 + at,
+            ack_number: Some(REMOTE_SEQ + 1 + 1),
+            payload,
+            ..RECV_TEMPL
+        };
+        send!(s, there(0, 3));
+        s.send_slice(b"abcdef").unwrap();
+        s.close();
+        assert_eq!(s.state, State::LastAck);
+        recv!(s, [here(0, TcpControl::None, &b"abc"[..])]);
+        send!(s, there(3, 0));
+        recv_nothing!(s);
+        send!(s, there(3, 256));
+        recv!(s, [here(3, TcpControl::Fin, &b"def"[..])]);
+        send!(s, there(7, 256));
+        assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_last_ack_repairs_what_got_lost() {
+        let mut s = socket_with_ten_segments_sent();
+        send!(s, time 1000, TcpRepr { control: TcpControl::Fin, ..sack(0, &[]) });
+        s.close();
+        assert_eq!(s.state, State::LastAck);
+        recv!(s, time 1000, [TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1 + 30,
+            ack_number: Some(REMOTE_SEQ + 1 + 1),
+            ..RECV_TEMPL
+        }]);
+        send!(s, time 1100, TcpRepr { seq_number: REMOTE_SEQ + 1 + 1, ..sack(0, &[(1, 5)]) });
+        recv!(s, time 1100, [TcpRepr { ack_number: Some(REMOTE_SEQ + 1 + 1), ..segment(0) }]);
+    }
+
+    #[test]
     fn test_last_ack_close() {
         let mut s = socket_last_ack();
         s.close();
