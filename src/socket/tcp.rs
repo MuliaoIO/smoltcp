@@ -11197,4 +11197,37 @@ mod test {
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
     }
+
+    /// The other end has filled our window, and a segment of it was lost. What it acknowledges still counts.
+    #[test]
+    fn test_an_ack_right_behind_a_full_window_counts() {
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 1000, [TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"abcdef"[..],
+            ..RECV_TEMPL
+        }]);
+        let behind = REMOTE_SEQ + 1 + 64;
+        let ack = |seq_number| TcpRepr {
+            seq_number,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        };
+        send!(s, time 1000, ack(behind + 1), Some(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+        // This one would have its place in there, and there is none.
+        let fin = TcpRepr {
+            control: TcpControl::Fin,
+            ..ack(behind)
+        };
+        send!(s, time 1000, fin);
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1);
+        send!(s, time 1000, ack(behind));
+        assert_eq!(s.local_seq_no, LOCAL_SEQ + 1 + 6);
+    }
 }
