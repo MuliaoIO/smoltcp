@@ -4029,6 +4029,61 @@ mod test {
         assert_eq!(s.tuple, None);
     }
 
+    /// Upstream #1266 (1). Back in LISTEN after that RST, it has forgotten what it acknowledged and offered
+    /// in its SYN|ACK: the next connection is measured against its own window, also when its first ACK comes before any
+    /// SYN|ACK of its own has gone out.
+    #[test]
+    fn test_syn_received_rst_forgets_the_window_it_offered() {
+        let mut s = socket_listen();
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                ..SEND_TEMPL
+            },
+        );
+        recv(&mut s, Instant::from_millis(0), |_| ());
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: None,
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(s.state, State::Listen);
+        assert_eq!(s.remote_last_ack, None);
+        // 2^30 behind the first, and the ISN in here is LOCAL_SEQ again.
+        let again = REMOTE_SEQ + (1usize << 30) + (1usize << 30) + (1usize << 30);
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: again,
+                ack_number: None,
+                ..SEND_TEMPL
+            },
+        );
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: again + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(s.state, State::Established);
+        s.cx.set_now(Instant::from_millis(0));
+        let _ = s.socket.dispatch(&mut s.cx, |_, _, _| Ok::<(), ()>(()));
+    }
+
     #[test]
     fn test_syn_received_no_window_scaling() {
         let mut s = socket_listen();
