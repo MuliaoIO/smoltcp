@@ -539,6 +539,23 @@ mod test {
     }
 
     #[test]
+    fn slow_start_ends_at_ssthresh() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        cubic.cwnd = MSS * 12;
+        cubic.ssthresh = MSS * 16;
+        ack(&mut cubic, MSS * 4, Instant::from_millis(0));
+        assert_eq!(cubic.window(), MSS * 16);
+        assert_eq!(cubic.recovery_start, None);
+
+        // With one ACK for more than that, the rest counts as in congestion avoidance.
+        cubic.cwnd = MSS * 12;
+        ack(&mut cubic, MSS * 12, Instant::from_millis(0));
+        assert_eq!(cubic.window(), MSS * 16 + MSS / 2);
+        assert!(cubic.recovery_start.is_some());
+    }
+
+    #[test]
     fn one_ack_for_many_segments_counts_like_many_acks() {
         for (what, ssthresh) in [("slow start", usize::MAX), ("avoidance", MSS)] {
             let grown = |acks: usize| {
