@@ -40,6 +40,7 @@ fn netsim() {
 
         for loss in losses {
             let result = run_test(TestSpec {
+                nagle: true,
                 flows: vec![FlowSpec {
                     rtt: Box::new(move |_| rtt),
                     loss,
@@ -107,6 +108,7 @@ fn netsim_multiflow() {
         }
 
         let test_spec = TestSpec {
+            nagle: true,
             flows: flow_specs,
             buffer,
             bandwidth,
@@ -160,6 +162,7 @@ fn netsim_queue_filled_by_oneself() {
             seed_b_to_a: 1000 * seed + 2 * i + 1,
         };
         let mut r = run_test(TestSpec {
+            nagle: false,
             flows: (0..flows).map(flow).collect(),
             buffer: 512 * 1024,
             bandwidth: 36_000_000 / 8,
@@ -170,7 +173,7 @@ fn netsim_queue_filled_by_oneself() {
         r
     };
     let short = run(1, 0, 20, 64, 0.0, 2).throughput;
-    assert!(short > 2800.0, "{short}");
+    assert!(short > 3100.0, "{short}");
     let two = run(2, 0, 50, 256, 0.0, 8);
     assert!(
         two.min_throughput > 1200.0,
@@ -204,6 +207,8 @@ struct FlowSpec {
 /// Test parameters.
 /// A combination of per-flow specifications and a shared bottle neck to run flows through.
 struct TestSpec {
+    /// Whether Nagle's algorithm is on, as it is by default.
+    nagle: bool,
     flows: Vec<FlowSpec>,
     /// Socket rx/tx buffer size.
     buffer: usize,
@@ -300,15 +305,17 @@ fn run_test(case: TestSpec) -> TestResult {
         let mut sockets_a = SocketSet::new(Vec::new());
         let mut sockets_b = SocketSet::new(Vec::new());
 
-        let socket_a = tcp::Socket::new(
+        let mut socket_a = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; case.buffer]),
             tcp::SocketBuffer::new(vec![0; case.buffer]),
         );
-        let socket_b = tcp::Socket::new(
+        let mut socket_b = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; case.buffer]),
             tcp::SocketBuffer::new(vec![0; case.buffer]),
         );
+        socket_a.set_nagle_enabled(case.nagle);
         let handle_a = sockets_a.add(socket_a);
+        socket_b.set_nagle_enabled(case.nagle);
         let handle_b = sockets_b.add(socket_b);
 
         flows.push(Flow {
