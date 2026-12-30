@@ -145,6 +145,9 @@ pub struct InterfaceInner {
     #[cfg(feature = "proto-sixlowpan-fragmentation")]
     tag: u16,
     ip_addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>,
+    /// `ip_addrs` as a number. A set of sockets keeps the one it was asked with the last time: the addresses may have
+    /// changed since, and it may have been with another interface.
+    ip_addrs_are: u64,
     any_ip: bool,
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_enabled: bool,
@@ -274,6 +277,7 @@ impl Interface {
                 caps,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
+                ip_addrs_are: InterfaceInner::number_of(&[]),
                 any_ip: false,
                 routes: Routes::new(),
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
@@ -397,6 +401,7 @@ impl Interface {
     /// This function panics if any of the addresses are not unicast.
     pub fn update_ip_addrs<F: FnOnce(&mut Vec<IpCidr, IFACE_MAX_ADDR_COUNT>)>(&mut self, f: F) {
         f(&mut self.inner.ip_addrs);
+        self.inner.ip_addrs_are = InterfaceInner::number_of(&self.inner.ip_addrs);
         InterfaceInner::flush_neighbor_cache(&mut self.inner);
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
 
@@ -599,22 +604,18 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
-        #[allow(unused_mut)]
-        let mut res = sockets
-            .items()
-            .filter_map(|item| {
-                let socket_poll_at = item.socket.poll_at(&mut self.inner);
-                match item.meta.poll_at(
-                    socket_poll_at,
-                    |ip_addr| self.inner.has_neighbor(&ip_addr),
-                    timestamp,
-                ) {
-                    PollAt::Ingress => None,
-                    PollAt::Time(instant) => Some(instant),
-                    PollAt::Now => Some(Instant::from_millis(0)),
+        // Those in the queue say themselves what they want. All others have said it, and nothing has happened to them.
+        let mut res = sockets.first_timer();
+        for item in sockets.in_queue() {
+            match self.inner.socket_poll_at(item) {
+                PollAt::Ingress => {}
+                PollAt::Time(at) => res = Some(res.map_or(at, |t| t.min(at))),
+                PollAt::Now => {
+                    res = Some(Instant::from_millis(0));
+                    break;
                 }
-            })
-            .min();
+            }
+        }
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
@@ -722,11 +723,19 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        sockets.asked_with(self.inner.ip_addrs_are);
+        // Each of them once.
+        for _ in 0..sockets.due(self.inner.now) {
+            let Some(i) = sockets.next() else { break };
+            let Some(item) = sockets.item_mut(i) else {
+                continue;
+            };
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
             {
+                // Its neighbor may be found at any time, and nobody would say so to the socket.
+                sockets.queue(i);
                 continue;
             }
 
@@ -808,7 +817,11 @@ impl Interface {
             };
 
             match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
+                Err(EgressError::Exhausted) => {
+                    // Device buffer full. The next time it begins with this one, or there might never be room for it.
+                    sockets.queue_first(i);
+                    break;
+                }
                 Err(EgressError::Dispatch) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
                     // requests from the socket. However, without an additional rate limiting
@@ -818,8 +831,13 @@ impl Interface {
                         self.inner.now,
                         neighbor_addr.expect("non-IP response packet"),
                     );
+                    sockets.queue(i);
                 }
-                Ok(()) => {}
+                Ok(()) => match item.socket.poll_at(&mut self.inner) {
+                    PollAt::Now => sockets.queue(i),
+                    PollAt::Time(at) => sockets.start_timer(i, at),
+                    PollAt::Ingress => {}
+                },
             }
         }
         result
@@ -827,6 +845,13 @@ impl Interface {
 }
 
 impl InterfaceInner {
+    /// When a socket is to be asked again, for all that it knows itself and that we know of its neighbor.
+    fn socket_poll_at(&mut self, item: &super::socket_set::Item) -> PollAt {
+        let at = item.socket.poll_at(self);
+        item.meta
+            .poll_at(at, |ip_addr| self.has_neighbor(&ip_addr), self.now)
+    }
+
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn now(&self) -> Instant {
         self.now
@@ -884,6 +909,7 @@ impl InterfaceInner {
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn set_ip_addrs(&mut self, addrs: Vec<IpCidr, IFACE_MAX_ADDR_COUNT>) {
         self.ip_addrs = addrs;
+        self.ip_addrs_are = Self::number_of(&self.ip_addrs);
     }
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
@@ -891,6 +917,24 @@ impl InterfaceInner {
         if !addr.is_unicast() {
             panic!("Hardware address {addr} is not unicast")
         }
+    }
+
+    /// Other addresses, another number (FNV-1a).
+    fn number_of(addrs: &[IpCidr]) -> u64 {
+        struct Fnv(u64);
+        impl core::hash::Hasher for Fnv {
+            fn write(&mut self, bytes: &[u8]) {
+                for byte in bytes {
+                    self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            fn finish(&self) -> u64 {
+                self.0
+            }
+        }
+        let mut number = Fnv(0xcbf2_9ce4_8422_2325);
+        core::hash::Hash::hash(addrs, &mut number);
+        core::hash::Hasher::finish(&number)
     }
 
     fn check_ip_addrs(addrs: &[IpCidr]) {
@@ -971,12 +1015,12 @@ impl InterfaceInner {
         let mut handled_by_raw_socket = false;
 
         // Pass every IP packet to all raw sockets we have registered.
-        for raw_socket in sockets
-            .items_mut()
-            .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
-        {
-            if raw_socket.accepts(ip_repr) {
+        for i in 0..sockets.slots() {
+            if let Some(raw_socket) = sockets.socket_mut::<raw::Socket>(i)
+                && raw_socket.accepts(ip_repr)
+            {
                 raw_socket.process(self, ip_repr, ip_payload);
+                sockets.touch(i);
                 handled_by_raw_socket = true;
             }
         }
