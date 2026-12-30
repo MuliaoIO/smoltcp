@@ -7,6 +7,7 @@ use core::fmt::Display;
 use core::task::Waker;
 use core::{fmt, mem};
 
+use crate::config::ASSEMBLER_MAX_SEGMENT_COUNT;
 use crate::phy::PacketMeta;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
@@ -323,8 +324,13 @@ enum Timer {
 }
 
 /// Of how many ranges that arrived behind a gap the sender keeps account. The other end says which these are, so
-/// there has to be an end to it. What is beyond counts as not arrived.
-const SACKED_RANGES: usize = 32;
+/// there has to be an end to it. What is beyond counts as not arrived, and is sent once more: as many as our own
+/// receiver keeps, which is asked for by who has room for it, and 32 at least.
+const SACKED_RANGES: usize = if ASSEMBLER_MAX_SEGMENT_COUNT > 32 {
+    ASSEMBLER_MAX_SEGMENT_COUNT
+} else {
+    32
+};
 
 /// How much may go out while losses are being repaired: as much as arrives, or a little less until what is on its way is
 /// down to the new window, and a little more once it is below (Proportional Rate Reduction, RFC 9937). The window alone

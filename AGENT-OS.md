@@ -45,26 +45,27 @@ program that uses smoltcp goes by its own.
 
 ## What it is worth, and where it is slower
 
-Upstream's simulator (`tests/netsim.rs`), set as Agent OS sets smoltcp: CUBIC, `assembler-max-segment-count-32`, no
-Nagle's algorithm, `set_min_rto` at 200 ms, IP packets of 1280 octets. (IPv4 here, and IPv6 there, which leaves 20
-octets less for the data of each.) KB/s for all streams together, five runs each, upstream's commit against this branch.
-A stream is 8 MB with a window of 512 KB; 4 MB on the 10 Mbit/s line and where packets are lost at random; 2 MB and a
-window of 256 KB on the one with 100 ms. Where nothing is lost at random, packets are lost only by a queue that is full.
+Upstream's simulator (`tests/netsim.rs`), set as Agent OS sets smoltcp: CUBIC, `assembler-max-segment-count-128`
+(upstream has 32 at most, and is measured with that), no Nagle's algorithm, `set_min_rto` at 200 ms, IP packets of 1280
+octets. (IPv4 here, and IPv6 there, which leaves 20 octets less for the data of each.) KB/s for all streams together,
+five runs each, upstream's commit against this branch. A stream is 8 MB with a window of 512 KB; 4 MB on the 10 Mbit/s
+line and where packets are lost at random; 2 MB and a window of 256 KB on the one with 100 ms. Where nothing is lost at
+random, packets are lost only by a queue that is full.
 
 | Mbit/s, there and back | queue | lost at random | one stream: upstream | here | | two streams: upstream | here | |
 |---|---|---|---|---|---|---|---|---|
-| 36, 20 ms | 64 KB | none | 1996 | 4001 | 2.01 times | 2905 | 4226 | 1.45 times |
-| 36, 20 ms | 256 KB | none | 2104 | 3983 | 1.89 times | 3395 | 4176 | 1.23 times |
+| 36, 20 ms | 64 KB | none | 1996 | 4118 | 2.06 times | 2905 | 4243 | 1.46 times |
+| 36, 20 ms | 256 KB | none | 2104 | 4118 | 1.96 times | 3395 | 4239 | 1.25 times |
 | 36, 20 ms | 1 MB | none | 3857 | 4118 | 1.07 times | 3638 | 4237 | 1.16 times |
-| 36, 50 ms | 64 KB | none | 1036 | 3673 | 3.55 times | 2147 | 3940 | 1.84 times |
-| 36, 50 ms | 256 KB | none | 1646 | 3623 | 2.20 times | 2456 | 3932 | 1.60 times |
+| 36, 50 ms | 64 KB | none | 1036 | 3682 | 3.55 times | 2147 | 3871 | 1.80 times |
+| 36, 50 ms | 256 KB | none | 1646 | 3667 | 2.23 times | 2456 | 4131 | 1.68 times |
 | 36, 50 ms | 1 MB | none | 3257 | 3740 | 1.15 times | 3791 | 4075 | 1.07 times |
-| 200, 20 ms | 64 KB | none | 2537 | 9855 | 3.88 times | 6116 | 17647 | 2.89 times |
-| 200, 20 ms | 256 KB | none | 13190 | 17152 | 1.30 times | 10618 | 20401 | 1.92 times |
+| 200, 20 ms | 64 KB | none | 2537 | 9869 | 3.89 times | 6116 | 16318 | 2.67 times |
+| 200, 20 ms | 256 KB | none | 13190 | 17152 | 1.30 times | 10618 | 20902 | 1.97 times |
 | 200, 20 ms | 1 MB | none | 13190 | 17152 | 1.30 times | 17954 | 20836 | 1.16 times |
 | 200, 100 ms | 64 KB | none | 1035 | 1038 | 1.00 times | 2006 | 2086 | 1.04 times |
-| 10, 60 ms | 64 KB | none | 514 | 1034 | 2.01 times | 878 | 1149 | 1.31 times |
-| 10, 60 ms | 256 KB | none | 522 | 999 | 1.91 times | 909 | 1121 | 1.23 times |
+| 10, 60 ms | 64 KB | none | 514 | 1111 | 2.16 times | 878 | 1149 | 1.31 times |
+| 10, 60 ms | 256 KB | none | 522 | 1046 | 2.00 times | 909 | 1157 | 1.27 times |
 | 36, 50 ms | 1 MB | 0.1% | 1617 | 2456 | 1.52 times | 2879 | 3457 | 1.20 times |
 | 36, 50 ms | 1 MB | 1% | 348 | 481 | 1.38 times | 650 | 890 | 1.37 times |
 
@@ -84,7 +85,7 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `tcp/congestion/cubic.rs`, `on_ack` | the window grows by all that an ACK acknowledges, not by one segment of it | one ACK often speaks for several segments, and the window opened many times more slowly then (upstream issue 1275) | `one_ack_for_many_segments_counts_like_many_acks`, `slow_start_works` |
 | `tcp.rs`, `gap_to_resend`, `recover`, `resent` | after a loss, the next missing segment goes out for each ACK that goes only part of the way (RFC 6582) | it waited for three more ACKs, or for the timer | `test_without_sack_each_partial_ack_repairs_the_next` |
 | `tcp.rs`, `gap_to_resend` | a fast retransmit sends what was sent before and nothing else, and a FIN alone too | it sent octets for which the other end may have no room (upstream issue 1234), and lost a FIN that was alone for good (upstream issue 1276) | `test_fast_retransmit_sends_nothing_new`, `test_fast_retransmit_of_a_fin_alone` |
-| `tcp.rs`, `on_sack` | what the other end says it has (SACK, RFC 2018) is kept: sorted, apart, in flight, 32 ranges at most | upstream sends SACK and takes no notice of it (upstream issues 256, 1275). Whoever is there may say anything, and as much of it as he likes | `test_sack_ranges_are_kept_sorted_and_apart`, `test_sack_of_what_is_not_in_flight_is_ignored`, `test_sack_keeps_the_nearest_ranges_when_there_are_too_many`, `test_sack_from_somebody_who_lies` |
+| `tcp.rs`, `on_sack` | what the other end says it has (SACK, RFC 2018) is kept: sorted, apart, in flight, and as many ranges at most as our receiver keeps, but 32 at least | upstream sends SACK and takes no notice of it (upstream issues 256, 1275). Whoever is there may say anything, and as much of it as he likes | `test_sack_ranges_are_kept_sorted_and_apart`, `test_sack_of_what_is_not_in_flight_is_ignored`, `test_sack_keeps_the_nearest_ranges_when_there_are_too_many`, `test_sack_from_somebody_who_lies` |
 | `tcp.rs`, `gaps`, `gap_to_resend` | all that is missing is sent again in one round, each segment once (RFC 6675) | it was one segment for each round trip | `test_sack_repairs_every_gap_in_one_round`, `test_sack_first_gap_is_repaired_whatever_the_window`, `tests/netsim.rs` |
 | `tcp.rs`, `pipe`, and no `on_dup_ack` with SACK | what arrived and what is lost is not counted as on the way | otherwise the window is full of what is no longer there, or counts it twice | `test_sack_what_arrived_makes_room_in_the_window`, `test_sack_window_is_not_made_larger_for_what_arrived` |
 | `tcp.rs`, `process` | more than three segments behind a gap are a loss, whatever the number of ACKs | ACKs get lost too | `test_sack_one_ack_is_enough_to_see_a_loss` |
@@ -104,3 +105,4 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `tcp/congestion/cubic.rs`, `on_ack` | slow start ends at `ssthresh`, also within one ACK | one ACK may speak for many segments, most of all after a timeout, and all of them took the window past it | `slow_start_ends_at_ssthresh` |
 | `tcp.rs`, `room_for_new` | if there is more to send than there is room for, only whole segments go (RFC 9293, 3.8.6.2.1) | both windows move on by a few octets with each ACK, and with Nagle's algorithm off each time these few went as a segment of their own | `test_a_window_that_grows_by_a_little_is_no_reason_for_a_short_segment`, `test_a_window_that_opens_by_a_little_is_no_reason_for_a_short_segment`, `netsim_queue_filled_by_oneself` |
 | `tcp.rs`, `dispatch`, and `tcp/congestion/cubic.rs`, `on_handshake_rto` | a SYN that got lost is no congestion; one segment to begin with only after the second (RFC 5681, 3.1, as Linux has it) | slow start ended at two segments then, before any data had been sent: a connection whose first packet got lost stayed slow | `test_a_lost_handshake_is_not_congestion`, `netsim_lost_syn`, `begins_with_ten_segments` |
+| `gen_config.py`, `Cargo.toml`; `tcp.rs`, `SACKED_RANGES` | there may be 128 holes, for the receiver and for the sender | it ended at 32: beyond that, what had arrived was thrown away or forgotten, and sent once more | `netsim_nothing_crosses_twice` |
