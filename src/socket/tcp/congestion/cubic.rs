@@ -35,6 +35,7 @@ pub struct Cubic {
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
+    handshake_repeated: bool,
 }
 
 impl Cubic {
@@ -53,6 +54,7 @@ impl Cubic {
             in_fast_recovery: false,
             in_rto_recovery: false,
             idle_start: None,
+            handshake_repeated: false,
         };
         cubic.recompute_k();
         cubic
@@ -240,13 +242,24 @@ impl Controller for Cubic {
         self.idle_start = None;
     }
 
+    fn on_handshake_rto(&mut self) {
+        // A SYN alone was on its way, so `ssthresh` stays: how much the line takes nobody knows yet.
+        // RFC 5681, 3.1, begins with one segment then. Here as in Linux only from the second time on:
+        // the timer begins with one second, no longer with three (RFC 6298), and one lost packet says little.
+        if self.handshake_repeated {
+            self.cwnd = self.mss;
+        }
+        self.handshake_repeated = true;
+    }
+
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
         // Known from the handshake on. RFC 6928: ten segments to begin with, if they are
-        // no larger than usual; one only after a handshake that had to be repeated.
+        // no larger than usual; one only after a handshake that had to be repeated twice.
         if self.cwnd == INITIAL_CWND {
             self.cwnd = (10 * mss).min(14_600.max(2 * mss));
         }
+        self.cwnd = self.cwnd.max(mss);
         self.recompute_k();
     }
 
@@ -483,11 +496,24 @@ mod test {
             assert_eq!(cubic.window(), window);
         }
 
-        // Not after a handshake that got lost at first.
-        let mut cubic = Cubic::new();
-        cubic.on_rto(Instant::from_millis(0), 1);
-        cubic.set_mss(1240);
-        assert!(cubic.window() <= 1240);
+        // After a handshake that got lost once too, and with one after the second time.
+        // Who connects hears of the MSS after that, who listens before.
+        for (lost, window) in [(1, 12_400), (2, 1240), (3, 1240)] {
+            for connects in [true, false] {
+                let mut cubic = Cubic::new();
+                if !connects {
+                    cubic.set_mss(1240);
+                }
+                for _ in 0..lost {
+                    cubic.on_handshake_rto();
+                }
+                if connects {
+                    cubic.set_mss(1240);
+                }
+                assert_eq!(cubic.window(), window, "{lost} {connects}");
+                assert_eq!(cubic.ssthresh, usize::MAX);
+            }
+        }
     }
 
     #[test]

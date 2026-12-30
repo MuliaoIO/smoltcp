@@ -2856,9 +2856,12 @@ impl<'a> Socket<'a> {
 
                 // Inform the congestion controller that we're retransmitting and should enter the slow start state
                 let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_rto(cx.now(), in_flight);
+                let controller = self.congestion_controller.inner_mut();
+                if matches!(self.state, State::SynSent | State::SynReceived) {
+                    controller.on_handshake_rto();
+                } else {
+                    controller.on_rto(cx.now(), in_flight);
+                }
 
                 // Rewind "last sequence number sent", as if we never
                 // had sent them. This will cause all data in the queue
