@@ -7289,6 +7289,107 @@ mod test {
         )
     }
 
+    /// How many segments go out at once when the handshake is done, with the ACK of all of them, and when nobody
+    /// answers those; the first `lost` SYNs of this end got lost.
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn sent_after_lost_handshakes(connects: bool, lost: i64) -> [usize; 3] {
+        let mut s = socket_with_buffer_sizes(100_000, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.set_nagle_enabled(false);
+        if connects {
+            s.socket
+                .connect(&mut s.cx, REMOTE_END, LOCAL_END.port)
+                .unwrap();
+            s.local_seq_no = LOCAL_SEQ;
+            s.remote_last_seq = LOCAL_SEQ;
+        } else {
+            s.listen(LOCAL_END.port).unwrap();
+            send!(
+                s,
+                TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: REMOTE_SEQ,
+                    ack_number: None,
+                    max_seg_size: Some(1000),
+                    window_scale: Some(2),
+                    ..SEND_TEMPL
+                }
+            );
+        }
+        let sent = |s: &mut TestSocket, now| {
+            s.cx.set_now(Instant::from_millis(now));
+            let mut sent = vec![];
+            while s.socket.poll_at(&mut s.cx) == PollAt::Now
+                || matches!(s.socket.poll_at(&mut s.cx), PollAt::Time(at) if at <= s.cx.now())
+            {
+                let _ = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                    sent.push((repr.control, repr.seq_number, repr.payload.len()));
+                    Ok::<_, ()>(())
+                });
+            }
+            sent
+        };
+        // The timer has one second, then two, then four.
+        let mut now = 0;
+        for i in 0..=lost {
+            now = ((1 << i) - 1) * 1000;
+            let syn = sent(&mut s, now);
+            assert_eq!(syn.len(), 1, "{i}");
+            assert_eq!(syn[0].0, TcpControl::Syn);
+        }
+        let first = s.local_seq_no + 1;
+        let mut ack = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(first),
+            window_len: 60_000,
+            ..SEND_TEMPL
+        };
+        now += 50;
+        if connects {
+            let syn_ack = TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                max_seg_size: Some(1000),
+                window_scale: Some(2),
+                ..ack
+            };
+            send!(s, time now, syn_ack);
+        } else {
+            send!(s, time now, ack);
+        }
+        s.send_slice(&[0; 100_000]).unwrap();
+        let mut segments = [0; 3];
+        for (i, segments) in segments.iter_mut().enumerate() {
+            let data = sent(&mut s, now);
+            let data: Vec<_> = data.iter().filter(|(_, _, len)| *len > 0).collect();
+            assert!(data.iter().all(|(_, _, len)| *len == 1000), "{data:?}");
+            *segments = data.len();
+            let (_, seq, len) = data[data.len() - 1];
+            ack.ack_number = Some(*seq + *len);
+            if i == 0 {
+                now += 50;
+                send!(s, time now, ack);
+            } else {
+                now += 10_000;
+            }
+        }
+        segments
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_a_lost_handshake_is_not_congestion() {
+        for connects in [true, false] {
+            for (lost, segments) in [(0, [10, 20, 1]), (1, [10, 20, 1]), (2, [1, 2, 1])] {
+                assert_eq!(
+                    sent_after_lost_handshakes(connects, lost),
+                    segments,
+                    "{connects} {lost}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_established_retransmit_for_dup_ack() {
         let mut s = socket_established();

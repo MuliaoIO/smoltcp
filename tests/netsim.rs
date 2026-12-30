@@ -44,6 +44,7 @@ fn netsim() {
                 flows: vec![FlowSpec {
                     rtt: Box::new(move |_| rtt),
                     loss,
+                    syns_lost: 0,
                     bytes: BYTES,
                     seed_a_to_b: 0,
                     seed_b_to_a: 1,
@@ -99,6 +100,7 @@ fn netsim_multiflow() {
                     )
                 }),
                 loss: wire_loss,
+                syns_lost: 0,
                 bytes: bytes_per_flow,
                 seed_a_to_b: (i * 2) as u64,
                 seed_b_to_a: (i * 2 + 1) as u64,
@@ -157,6 +159,7 @@ fn netsim_queue_filled_by_oneself() {
         let flow = |i| FlowSpec {
             rtt: Box::new(move |_| Duration::from_millis(rtt)),
             loss,
+            syns_lost: 0,
             bytes: bytes << 20,
             seed_a_to_b: 1000 * seed + 2 * i,
             seed_b_to_a: 1000 * seed + 2 * i + 1,
@@ -189,6 +192,32 @@ fn netsim_queue_filled_by_oneself() {
     assert!(lossy > 432.0, "{lossy}");
 }
 
+/// A connection whose SYN got lost has to wait for the timer, for one second. It is no slower than others after that.
+#[cfg(feature = "socket-tcp-cubic")]
+#[test]
+fn netsim_lost_syn() {
+    let millis = |syns_lost| {
+        let bytes = 1_200_000;
+        let r = run_test(TestSpec {
+            nagle: false,
+            flows: vec![FlowSpec {
+                rtt: Box::new(|_| Duration::from_millis(50)),
+                loss: 0.0,
+                syns_lost,
+                bytes,
+                seed_a_to_b: 0,
+                seed_b_to_a: 1,
+            }],
+            buffer: 512 * 1024,
+            bandwidth: 36_000_000 / 8,
+            capacity: 256 * 1024,
+        });
+        1000.0 * r.seconds
+    };
+    let (none, one) = (millis(0), millis(1));
+    assert!(one < none + 1050.0, "{none} {one}");
+}
+
 /// Per-flow workload spec. One per flow.
 struct FlowSpec {
     /// Called once per side when constructing the flow, with each side's seeded RNG.
@@ -196,6 +225,8 @@ struct FlowSpec {
     rtt: Box<dyn Fn(&mut ChaCha20Rng) -> Duration>,
     /// Random loss applied on the wire (after the shared bottleneck)
     loss: f64,
+    /// How many of the SYNs from B, who connects and sends, get lost.
+    syns_lost: usize,
     /// Target receive byte count. Loop runs until every flow has hit its target.
     bytes: usize,
     /// Seed for the A->B wire's loss RNG.
@@ -271,11 +302,13 @@ fn run_test(case: TestSpec) -> TestResult {
         let wire_a_to_b = Rc::new(RefCell::new(Wire::new(
             rtt_a_to_b / 2,
             spec.loss,
+            0,
             rng_a_to_b,
         )));
         let wire_b_to_a = Rc::new(RefCell::new(Wire::new(
             rtt_b_to_a / 2,
             spec.loss,
+            spec.syns_lost,
             rng_b_to_a,
         )));
 
@@ -426,6 +459,8 @@ fn run_test(case: TestSpec) -> TestResult {
     };
 
     TestResult {
+        #[cfg(feature = "socket-tcp-cubic")]
+        seconds: duration_secs,
         throughput,
         min_throughput,
         max_throughput,
@@ -439,6 +474,8 @@ fn duration_to_secs(d: Duration) -> f64 {
 }
 
 struct TestResult {
+    #[cfg(feature = "socket-tcp-cubic")]
+    seconds: f64,
     /// Aggregate throughput across all flows, bytes/sec.
     throughput: f64,
     /// Slowest flow's throughput, bytes/sec.
@@ -527,22 +564,31 @@ struct Wire {
     queue: BinaryHeap<Packet>,
     latency: Duration,
     loss: f64,
+    syns_lost: usize,
     rng: ChaCha20Rng,
     next_id: u64,
 }
 
 impl Wire {
-    fn new(latency: Duration, loss: f64, rng: ChaCha20Rng) -> Self {
+    fn new(latency: Duration, loss: f64, syns_lost: usize, rng: ChaCha20Rng) -> Self {
         Self {
             queue: BinaryHeap::new(),
             latency,
             loss,
+            syns_lost,
             rng,
             next_id: 0,
         }
     }
 
     fn push(&mut self, data: Vec<u8>, tx_done: Instant) {
+        // Ethernet, IPv4 without options, and the flags of TCP.
+        let is_syn = data[12..14] == [8, 0] && data[14 + 20 + 13] & 2 != 0;
+        if is_syn && self.syns_lost > 0 {
+            log::info!("SYN LOST (wire)");
+            self.syns_lost -= 1;
+            return;
+        }
         if self.rng.r#gen::<f64>() < self.loss {
             log::info!("PACKET LOST (wire)");
             return;
