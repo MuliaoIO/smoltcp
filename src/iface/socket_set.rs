@@ -74,6 +74,8 @@ impl<'a> SocketSet<'a> {
         let socket = socket.upcast();
 
         for (index, slot) in self.sockets.iter_mut().enumerate() {
+            #[cfg(test)]
+            crate::tests::asked();
             if slot.inner.is_none() {
                 return put(index, slot, socket);
             }

@@ -5,6 +5,16 @@ use crate::phy::{self, Device, DeviceCapabilities, Medium};
 use crate::time::Instant;
 use crate::wire::*;
 
+std::thread_local! {
+    /// How often a TCP socket was asked whether a segment is for it, what it has to send, or when.
+    pub(crate) static ASKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[allow(unused)]
+pub(crate) fn asked() {
+    ASKED.set(ASKED.get() + 1);
+}
+
 pub(crate) fn setup<'a>(medium: Medium) -> (Interface, SocketSet<'a>, TestingDevice) {
     let mut device = TestingDevice::new(medium);
     let iface = setup_with_device(medium, &mut device);
