@@ -26,6 +26,9 @@ pub(super) trait Controller {
     /// Fired on a retransmission timeout.
     fn on_rto(&mut self, now: Instant, in_flight: usize) {}
 
+    /// Fired instead when the handshake is what got no answer.
+    fn on_handshake_rto(&mut self) {}
+
     /// Fired after an inferred loss via three duplicate acks.
     fn on_loss(&mut self, now: Instant, in_flight: usize) {}
 
