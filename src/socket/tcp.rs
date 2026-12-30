@@ -1864,6 +1864,9 @@ impl<'a> Socket<'a> {
     }
 
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
+        #[cfg(test)]
+        crate::tests::asked();
+
         if self.state == State::Closed {
             return false;
         }
