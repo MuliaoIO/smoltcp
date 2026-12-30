@@ -524,6 +524,17 @@ enum AckDelayTimer {
     LinkChange,
 }
 
+/// See [`Socket::ends`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) enum Ends {
+    /// No segment is for it.
+    None,
+    /// It listens at this port.
+    Port(u16),
+    /// Its own and the other one.
+    Both(IpEndpoint, IpEndpoint),
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct Tuple {
@@ -1867,6 +1878,15 @@ impl<'a> Socket<'a> {
         self.challenge_ack_timer = cx.now() + Duration::from_secs(1);
 
         Some(self.ack_reply(ip_repr, repr))
+    }
+
+    /// What decides whether a segment is for this socket: `accepts` is never true where this does not fit.
+    pub(crate) fn ends(&self) -> Ends {
+        match &self.tuple {
+            _ if self.state == State::Closed => Ends::None,
+            Some(tuple) => Ends::Both(tuple.local, tuple.remote),
+            None => Ends::Port(self.listen_endpoint.port),
+        }
     }
 
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
