@@ -7808,6 +7808,98 @@ mod test {
         }
     }
 
+    /// The window grows by a few octets with each ACK, and by less than a segment. That is no reason to send so little.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_a_window_that_grows_by_a_little_is_no_reason_for_a_short_segment() {
+        const ALL: usize = 64_000;
+        let mut s = socket_established_with_buffer_sizes(ALL, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.set_nagle_enabled(false);
+        s.set_ack_delay(None);
+        (s.remote_mss, s.remote_win_len) = (100, ALL);
+        s.congestion_controller.inner_mut().set_mss(100);
+        let grow = |s: &mut TestSocket, by| {
+            let control = s.congestion_controller.inner_mut();
+            control.on_ack(Instant::ZERO, by, 100, &RttEstimator::default());
+        };
+        // What goes now, segment by segment.
+        let sent = |s: &mut TestSocket| {
+            let (mut all, mut went) = (vec![], true);
+            while went {
+                went = false;
+                let r = s.socket.dispatch(&mut s.cx, |_, _, (_, repr)| {
+                    went = true;
+                    all.push(repr.payload.len());
+                    Ok::<_, ()>(())
+                });
+                assert_eq!(r, Ok(()));
+            }
+            all
+        };
+        let window = s.congestion_controller.inner_mut().window();
+        let (whole, rest) = (window / 100, window % 100);
+        s.send_slice(&[7; ALL][..100 * (whole + 1) + 20]).unwrap();
+        assert_eq!(sent(&mut s), vec![100; whole]);
+        grow(&mut s, 99 - rest);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(1000))
+        );
+        assert_eq!(sent(&mut s), []);
+        // Not beside an ACK either.
+        let hello = TcpRepr {
+            payload: b"hello",
+            window_len: ALL as u16,
+            ..sack(0, &[])
+        };
+        send!(s, hello);
+        assert_eq!(sent(&mut s), [0]);
+        // Now a segment has room. Behind it are 20 octets, and there is room for 10 of them.
+        grow(&mut s, 11);
+        assert_eq!(sent(&mut s), [100]);
+        // That is all there is to say: it does not have to wait for a segment's worth of room.
+        grow(&mut s, 10);
+        assert_eq!(sent(&mut s), [20]);
+    }
+
+    /// The same for the window of the other end.
+    #[test]
+    fn test_a_window_that_opens_by_a_little_is_no_reason_for_a_short_segment() {
+        let mut s = socket_established_with_buffer_sizes(1000, 64);
+        s.set_nagle_enabled(false);
+        s.remote_mss = 100;
+        let ack = |at, window_len| TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + at),
+            window_len,
+            ..SEND_TEMPL
+        };
+        let hundred = |i: usize| TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 100 * i,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &[7; 100],
+            ..RECV_TEMPL
+        };
+        send!(s, ack(0, 250));
+        s.send_slice(&[7; 1000]).unwrap();
+        recv!(s, [hundred(0), hundred(1)]);
+        recv_nothing!(s);
+        send!(s, ack(100, 250));
+        recv!(s, [hundred(2)]);
+        recv_nothing!(s);
+        // Nothing is on its way, so nothing else will come that opens it.
+        send!(s, ack(300, 50));
+        recv!(
+            s,
+            [TcpRepr {
+                payload: &[7; 50],
+                ..hundred(3)
+            }]
+        );
+        recv_nothing!(s);
+    }
+
     #[cfg(feature = "socket-tcp-cubic")]
     #[test]
     fn test_sack_repairs_no_faster_than_segments_arrive() {
