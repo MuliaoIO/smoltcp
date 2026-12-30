@@ -11,10 +11,35 @@ use crate::socket::{AnySocket, Socket};
 #[derive(Debug, Default)]
 pub struct SocketStorage<'a> {
     inner: Option<Item<'a>>,
+    links: Links,
 }
 
 impl<'a> SocketStorage<'a> {
-    pub const EMPTY: Self = Self { inner: None };
+    pub const EMPTY: Self = Self {
+        inner: None,
+        links: Links::NONE,
+    };
+}
+
+/// No slot.
+const NO: usize = usize::MAX;
+
+/// What a slot has of the lists of its set. They live in the slots, so that they need no memory of their own, with or
+/// without a heap, and can neither overflow nor grow with what has come and gone.
+#[derive(Debug, Clone, Copy)]
+struct Links {
+    /// While the slot is empty: the next empty one.
+    next_empty: usize,
+}
+
+impl Links {
+    const NONE: Self = Self { next_empty: NO };
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Self::NONE
+    }
 }
 
 /// An item of a socket set.
@@ -43,6 +68,8 @@ impl fmt::Display for SocketHandle {
 #[derive(Debug)]
 pub struct SocketSet<'a> {
     sockets: ManagedSlice<'a, SocketStorage<'a>>,
+    /// The empty slots.
+    empty: usize,
 }
 
 impl<'a> SocketSet<'a> {
@@ -51,8 +78,16 @@ impl<'a> SocketSet<'a> {
     where
         SocketsT: Into<ManagedSlice<'a, SocketStorage<'a>>>,
     {
-        let sockets = sockets.into();
-        SocketSet { sockets }
+        let mut set = SocketSet {
+            sockets: sockets.into(),
+            empty: NO,
+        };
+        // All of it is empty: nobody can take back the storage of a set, with what is in it.
+        for i in (0..set.sockets.len()).rev() {
+            set.sockets[i].links.next_empty = set.empty;
+            set.empty = i;
+        }
+        set
     }
 
     /// Add a socket to the set, and return its handle.
@@ -60,36 +95,30 @@ impl<'a> SocketSet<'a> {
     /// # Panics
     /// This function panics if the storage is fixed-size (not a `Vec`) and is full.
     pub fn add<T: AnySocket<'a>>(&mut self, socket: T) -> SocketHandle {
-        fn put<'a>(index: usize, slot: &mut SocketStorage<'a>, socket: Socket<'a>) -> SocketHandle {
-            net_trace!("[{}]: adding", index);
-            let handle = SocketHandle(index);
-            let mut meta = Meta::default();
-            meta.handle = handle;
-            *slot = SocketStorage {
-                inner: Some(Item { meta, socket }),
-            };
-            handle
-        }
-
-        let socket = socket.upcast();
-
-        for (index, slot) in self.sockets.iter_mut().enumerate() {
-            #[cfg(test)]
-            crate::tests::asked();
-            if slot.inner.is_none() {
-                return put(index, slot, socket);
+        let index = match self.empty {
+            NO => match &mut self.sockets {
+                ManagedSlice::Borrowed(_) => panic!("adding a socket to a full SocketSet"),
+                #[cfg(feature = "alloc")]
+                ManagedSlice::Owned(sockets) => {
+                    sockets.push(SocketStorage::EMPTY);
+                    self.sockets.len() - 1
+                }
+            },
+            index => {
+                self.empty = self.sockets[index].links.next_empty;
+                index
             }
-        }
+        };
 
-        match &mut self.sockets {
-            ManagedSlice::Borrowed(_) => panic!("adding a socket to a full SocketSet"),
-            #[cfg(feature = "alloc")]
-            ManagedSlice::Owned(sockets) => {
-                sockets.push(SocketStorage { inner: None });
-                let index = sockets.len() - 1;
-                put(index, &mut sockets[index], socket)
-            }
-        }
+        net_trace!("[{}]: adding", index);
+        let handle = SocketHandle(index);
+        let mut meta = Meta::default();
+        meta.handle = handle;
+        self.sockets[index].inner = Some(Item {
+            meta,
+            socket: socket.upcast(),
+        });
+        handle
     }
 
     /// Get a socket from the set by its handle, as mutable.
@@ -126,7 +155,11 @@ impl<'a> SocketSet<'a> {
     pub fn remove(&mut self, handle: SocketHandle) -> Socket<'a> {
         net_trace!("[{}]: removing", handle.0);
         match self.sockets[handle.0].inner.take() {
-            Some(item) => item.socket,
+            Some(item) => {
+                self.sockets[handle.0].links.next_empty = self.empty;
+                self.empty = handle.0;
+                item.socket
+            }
             None => panic!("handle does not refer to a valid socket"),
         }
     }
