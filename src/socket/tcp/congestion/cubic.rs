@@ -94,7 +94,7 @@ impl Controller for Cubic {
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
         // One ACK often speaks for several segments: all that it acknowledges counts, not one segment of it.
-        let segment = len.min(self.cwnd);
+        let mut segment = len.min(self.cwnd);
 
         self.absorb_idle(now);
 
@@ -120,13 +120,15 @@ impl Controller for Cubic {
             self.w_est = self.cwnd as f64;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by what was acknowledged.
-            self.cwnd = self
-                .cwnd
-                .saturating_add(segment)
-                .min(self.rwnd)
-                .max(self.mss);
-            return;
+            // Slow start: increase `cwnd` by what was acknowledged, up to `ssthresh`
+            // and past it by less than a segment. After a timeout one ACK often speaks
+            // for nearly all that was in flight before it. What is left counts below.
+            let first = segment.min((self.ssthresh - self.cwnd).max(self.mss));
+            self.cwnd = (self.cwnd + first).min(self.rwnd).max(self.mss);
+            segment -= first;
+            if segment == 0 || self.cwnd < self.ssthresh {
+                return;
+            }
         }
 
         // ca: RFC 9438 §4.2 and §4.3: Calculate W_cubic and W_est. Use whichever grows faster.
