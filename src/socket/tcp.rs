@@ -2802,6 +2802,9 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
+        #[cfg(test)]
+        crate::tests::asked();
+
         if self.tuple.is_none() {
             return Ok(());
         }
@@ -3292,6 +3295,9 @@ impl<'a> Socket<'a> {
 
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
+        #[cfg(test)]
+        crate::tests::asked();
+
         // The logic here mirrors the beginning of dispatch() closely.
         if self.tuple.is_none() {
             // No one to talk to, nothing to transmit.
