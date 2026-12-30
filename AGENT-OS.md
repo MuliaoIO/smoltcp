@@ -53,24 +53,24 @@ window of 256 KB on the one with 100 ms. Where nothing is lost at random, packet
 
 | Mbit/s, there and back | queue | lost at random | one stream: upstream | here | | two streams: upstream | here | |
 |---|---|---|---|---|---|---|---|---|
-| 36, 20 ms | 64 KB | none | 1996 | 3910 | 1.96 times | 2905 | 4120 | 1.42 times |
-| 36, 20 ms | 256 KB | none | 2104 | 3775 | 1.79 times | 3395 | 4053 | 1.19 times |
-| 36, 20 ms | 1 MB | none | 3857 | 4052 | 1.05 times | 3638 | 4159 | 1.14 times |
-| 36, 50 ms | 64 KB | none | 1036 | 3553 | 3.43 times | 2147 | 3859 | 1.80 times |
-| 36, 50 ms | 256 KB | none | 1646 | 3533 | 2.15 times | 2456 | 3845 | 1.57 times |
-| 36, 50 ms | 1 MB | none | 3257 | 3686 | 1.13 times | 3791 | 4010 | 1.06 times |
-| 200, 20 ms | 64 KB | none | 2537 | 9878 | 3.89 times | 6116 | 17046 | 2.79 times |
-| 200, 20 ms | 256 KB | none | 13190 | 16946 | 1.28 times | 10618 | 19731 | 1.86 times |
-| 200, 20 ms | 1 MB | none | 13190 | 16946 | 1.28 times | 17954 | 20532 | 1.14 times |
-| 200, 100 ms | 64 KB | none | 1035 | 1039 | 1.00 times | 2006 | 2081 | 1.04 times |
-| 10, 60 ms | 64 KB | none | 514 | 1023 | 1.99 times | 878 | 1119 | 1.27 times |
-| 10, 60 ms | 256 KB | none | 522 | 981 | 1.88 times | 909 | 1100 | 1.21 times |
-| 36, 50 ms | 1 MB | 0.1% | 1617 | 2190 | 1.35 times | 2879 | 3277 | 1.14 times |
-| 36, 50 ms | 1 MB | 1% | 348 | 439 | 1.26 times | 650 | 801 | 1.23 times |
+| 36, 20 ms | 64 KB | none | 1996 | 4001 | 2.01 times | 2905 | 4226 | 1.45 times |
+| 36, 20 ms | 256 KB | none | 2104 | 3983 | 1.89 times | 3395 | 4176 | 1.23 times |
+| 36, 20 ms | 1 MB | none | 3857 | 4118 | 1.07 times | 3638 | 4237 | 1.16 times |
+| 36, 50 ms | 64 KB | none | 1036 | 3673 | 3.55 times | 2147 | 3940 | 1.84 times |
+| 36, 50 ms | 256 KB | none | 1646 | 3623 | 2.20 times | 2456 | 3932 | 1.60 times |
+| 36, 50 ms | 1 MB | none | 3257 | 3740 | 1.15 times | 3791 | 4075 | 1.07 times |
+| 200, 20 ms | 64 KB | none | 2537 | 9855 | 3.88 times | 6116 | 17647 | 2.89 times |
+| 200, 20 ms | 256 KB | none | 13190 | 17152 | 1.30 times | 10618 | 20401 | 1.92 times |
+| 200, 20 ms | 1 MB | none | 13190 | 17152 | 1.30 times | 17954 | 20836 | 1.16 times |
+| 200, 100 ms | 64 KB | none | 1035 | 1038 | 1.00 times | 2006 | 2086 | 1.04 times |
+| 10, 60 ms | 64 KB | none | 514 | 1034 | 2.01 times | 878 | 1149 | 1.31 times |
+| 10, 60 ms | 256 KB | none | 522 | 999 | 1.91 times | 909 | 1121 | 1.23 times |
+| 36, 50 ms | 1 MB | 0.1% | 1617 | 2456 | 1.52 times | 2879 | 3457 | 1.20 times |
+| 36, 50 ms | 1 MB | 1% | 348 | 481 | 1.38 times | 650 | 890 | 1.37 times |
 
 **None of the 28 is slower than upstream.**
 
-The runs of one line differ. The slowest of all against upstream's of the same number had 0.75 times as much:
+The runs of one line differ. The slowest of all against upstream's of the same number had 0.74 times as much:
 36 Mbit/s, 50 ms, a queue of 1 MB, one stream, 1% lost at random.
 
 It is a simulator: no line of the real world has been measured for this table.
@@ -102,3 +102,4 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `tcp.rs`, `process`, LAST-ACK | with data still in front of the FIN, an ACK of nothing new is one like any other | it was answered and forgotten: a window that opened again was not seen, nor what a SACK told of, and the timer had to do both | `test_last_ack_goes_on_when_the_window_opens_again`, `test_last_ack_repairs_what_got_lost` |
 | `tcp/congestion/cubic.rs`, `set_mss` | a connection begins with ten segments (RFC 6928) | it was 2048 octets, less than two segments of the usual size, and all that is short was waiting for round trips | `begins_with_ten_segments` |
 | `tcp/congestion/cubic.rs`, `on_ack` | slow start ends at `ssthresh`, also within one ACK | one ACK may speak for many segments, most of all after a timeout, and all of them took the window past it | `slow_start_ends_at_ssthresh` |
+| `tcp.rs`, `room_for_new` | if there is more to send than there is room for, only whole segments go (RFC 9293, 3.8.6.2.1) | both windows move on by a few octets with each ACK, and with Nagle's algorithm off each time these few went as a segment of their own | `test_a_window_that_grows_by_a_little_is_no_reason_for_a_short_segment`, `test_a_window_that_opens_by_a_little_is_no_reason_for_a_short_segment`, `netsim_queue_filled_by_oneself` |
