@@ -509,6 +509,73 @@ fn test_neighbor_is_found() {
     assert_eq!(two.b.state(far), State::Established);
 }
 
+/// Whose a packet is, is not asked of each socket. Not either when it is nobody's, or begins a connection.
+#[test]
+fn test_idle_are_not_asked_whose_it_is() {
+    let mut two = two();
+    for from in 0..300 {
+        two.connected(20_000 + from);
+    }
+    let now = Instant::from_secs(1);
+    let mut cost = vec![];
+    for listens in [true, false] {
+        let far = listens.then(|| two.b.listen());
+        let near = two.a.connect(50_000 + u16::from(listens));
+        for back in [false, true, false, true] {
+            let (from, to) = two.way(back);
+            from.egress(now);
+            to.wire.rx.append(&mut from.wire.tx);
+            if !to.wire.rx.is_empty() {
+                cost.push(count(|| to.ingress(now)).0);
+            }
+        }
+        match far {
+            Some(far) => assert_eq!(two.b.state(far), State::Established),
+            None => assert_eq!(two.a.state(near), State::Closed),
+        }
+    }
+    assert_eq!(cost.len(), 5);
+    // Others may be in the same bucket of the table.
+    assert!(cost.iter().all(|n| *n < 12), "{cost:?}");
+}
+
+/// Several listen at the same port: the first one that is free takes what comes, as ever.
+#[test]
+fn test_first_that_listens() {
+    let mut two = two();
+    let far: Vec<_> = (0..4).map(|_| two.b.listen()).collect();
+    for (n, h) in far.iter().enumerate() {
+        two.a.connect(50_000 + n as u16);
+        two.settle(Instant::ZERO);
+        assert_eq!(two.b.state(*h), State::Established);
+        assert!(
+            far[n + 1..]
+                .iter()
+                .all(|h| two.b.state(*h) == State::Listen)
+        );
+    }
+}
+
+/// Many listen at the same port, for as many connections as may come at once. A segment of a connection that is there is
+/// not for them, and they are not asked.
+#[test]
+fn test_who_listens_is_not_asked_of_a_connection() {
+    let mut two = two();
+    let before: Vec<_> = (0..300).map(|_| two.b.sockets.add(socket())).collect();
+    let (near, far) = two.connected(50_000);
+    for h in before {
+        two.b.sockets.remove(h);
+        assert!(two.b.listen() < far);
+    }
+    let s = two.a.sockets.get_mut::<tcp::Socket>(near);
+    s.send_slice(b"hello").unwrap();
+    two.a.egress(Instant::ZERO);
+    two.b.wire.rx.append(&mut two.a.wire.tx);
+    let (asked, ()) = count(|| two.b.ingress(Instant::ZERO));
+    assert!(asked < 12, "{asked}");
+    assert_eq!(two.b.sockets.get::<tcp::Socket>(far).recv_queue(), 5);
+}
+
 /// A lot of them, that come and go, with a line that loses packets, and a clock that goes on. After each step the
 /// interface has to say the same as when it asks each socket: see `check`. And all that was sent arrives.
 #[test]
