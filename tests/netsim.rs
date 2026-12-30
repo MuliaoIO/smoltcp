@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::rc::Rc;
@@ -216,6 +216,35 @@ fn netsim_lost_syn() {
     };
     let (none, one) = (millis(0), millis(1));
     assert!(one < none + 1050.0, "{none} {one}");
+}
+
+/// When a flow fills the queue faster than it empties, every other segment is lost there: many holes at once. What has
+/// arrived behind them is not sent again, neither because the receiver had no place for one hole more, nor because the
+/// sender had none for what it was told.
+#[cfg(feature = "socket-tcp-cubic")]
+#[test]
+fn netsim_nothing_crosses_twice() {
+    if smoltcp::config::ASSEMBLER_MAX_SEGMENT_COUNT < 128 {
+        return;
+    }
+    for (bandwidth, rtt) in [(36, 20), (10, 60), (36, 50)] {
+        let r = run_test(TestSpec {
+            nagle: false,
+            flows: vec![FlowSpec {
+                rtt: Box::new(move |_| Duration::from_millis(rtt)),
+                loss: 0.0,
+                syns_lost: 0,
+                bytes: 8 << 20,
+                seed_a_to_b: 0,
+                seed_b_to_a: 1,
+            }],
+            buffer: 512 * 1024,
+            bandwidth: bandwidth * 1_000_000 / 8,
+            capacity: 64 * 1024,
+        });
+        assert!(r.tail_drop_rate > 0.0);
+        assert_eq!(r.crossed_twice, 0, "{bandwidth} {rtt}");
+    }
 }
 
 /// Per-flow workload spec. One per flow.
@@ -439,6 +468,12 @@ fn run_test(case: TestSpec) -> TestResult {
     let min_throughput = xs.iter().copied().fold(f64::INFINITY, f64::min) / duration_secs;
     let max_throughput = xs.iter().copied().fold(0.0_f64, f64::max) / duration_secs;
 
+    #[cfg(feature = "socket-tcp-cubic")]
+    let crossed_twice = flows
+        .iter()
+        .map(|f| f.a.device.get_ref().rx_wire.borrow().twice)
+        .sum();
+
     // fairness
     let sum_sq: f64 = xs.iter().map(|x| x * x).sum();
     let fairness = if sum_sq > 0.0 {
@@ -461,6 +496,8 @@ fn run_test(case: TestSpec) -> TestResult {
     TestResult {
         #[cfg(feature = "socket-tcp-cubic")]
         seconds: duration_secs,
+        #[cfg(feature = "socket-tcp-cubic")]
+        crossed_twice,
         throughput,
         min_throughput,
         max_throughput,
@@ -476,6 +513,9 @@ fn duration_to_secs(d: Duration) -> f64 {
 struct TestResult {
     #[cfg(feature = "socket-tcp-cubic")]
     seconds: f64,
+    /// Segments with data from B that got across more than once.
+    #[cfg(feature = "socket-tcp-cubic")]
+    crossed_twice: usize,
     /// Aggregate throughput across all flows, bytes/sec.
     throughput: f64,
     /// Slowest flow's throughput, bytes/sec.
@@ -567,6 +607,9 @@ struct Wire {
     syns_lost: usize,
     rng: ChaCha20Rng,
     next_id: u64,
+    /// Where the segments with data begin that got across, and how many did again.
+    crossed: BTreeSet<[u8; 4]>,
+    twice: usize,
 }
 
 impl Wire {
@@ -578,6 +621,8 @@ impl Wire {
             syns_lost,
             rng,
             next_id: 0,
+            crossed: BTreeSet::new(),
+            twice: 0,
         }
     }
 
@@ -592,6 +637,16 @@ impl Wire {
         if self.rng.r#gen::<f64>() < self.loss {
             log::info!("PACKET LOST (wire)");
             return;
+        }
+        // The same headers, and data behind them.
+        if data[12..14] == [8, 0] {
+            let headers = 20 + 4 * (data[14 + 20 + 12] >> 4) as usize;
+            let seq = data[14 + 20 + 4..][..4].try_into().unwrap();
+            if u16::from_be_bytes([data[16], data[17]]) as usize > headers
+                && !self.crossed.insert(seq)
+            {
+                self.twice += 1;
+            }
         }
         self.queue.push(Packet {
             data,
