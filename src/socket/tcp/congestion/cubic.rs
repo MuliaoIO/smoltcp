@@ -13,6 +13,8 @@ const C: f64 = 0.4;
 const ALPHA_CUBIC: f64 = 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC);
 
 const DEFAULT_MSS: usize = 1024;
+// Until the MSS is known.
+const INITIAL_CWND: usize = DEFAULT_MSS * 2;
 
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -39,7 +41,7 @@ impl Cubic {
     pub fn new() -> Cubic {
         let mut cubic = Cubic {
             w_max: DEFAULT_MSS * 2,
-            cwnd: DEFAULT_MSS * 2,
+            cwnd: INITIAL_CWND,
             mss: DEFAULT_MSS,
             rwnd: DEFAULT_MSS.saturating_mul(64),
             ssthresh: usize::MAX,
@@ -238,6 +240,11 @@ impl Controller for Cubic {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        // Known from the handshake on. RFC 6928: ten segments to begin with, if they are
+        // no larger than usual; one only after a handshake that had to be repeated.
+        if self.cwnd == INITIAL_CWND {
+            self.cwnd = (10 * mss).min(14_600.max(2 * mss));
+        }
         self.recompute_k();
     }
 
