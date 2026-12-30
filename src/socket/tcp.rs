@@ -1577,6 +1577,21 @@ impl<'a> Socket<'a> {
             .saturating_sub(self.pipe())
     }
 
+    /// How many octets may be sent now for the first time, if the other end has room for `window` of them. If that is not
+    /// all there is to send, whole segments only: both windows move on by a few octets with each ACK, and each time these
+    /// few would go as a segment of their own (RFC 9293, 3.8.6.2.1). This is not Nagle's algorithm: what is short because
+    /// there is no more to say goes at once.
+    fn room_for_new(&self, window: usize, effective_mss: usize) -> usize {
+        let waiting = self.tx_buffer.len().saturating_sub(self.flight_size());
+        let room = self.cwnd_remaining().min(window);
+        // With nothing on its way, nothing would come that makes more room.
+        if room < waiting && self.pipe() > 0 {
+            room - room % effective_mss.max(1)
+        } else {
+            room.min(waiting)
+        }
+    }
+
     /// Number of octets that arrived behind a gap.
     fn arrived(&self) -> usize {
         self.sacked.iter().map(|(l, r)| *r - *l).sum()
@@ -2670,19 +2685,16 @@ impl<'a> Socket<'a> {
             return true;
         }
 
-        // max sequence number we can send.
-        let max_send_seq =
-            self.local_seq_no + core::cmp::min(self.remote_win_len, self.tx_buffer.len());
-
-        // Max amount of octets we can send.
-        let capped_send_seq = if max_send_seq >= self.remote_last_seq {
-            max_send_seq - self.remote_last_seq
+        // Max amount of octets allowed by remote: its window may have shrunk since we sent.
+        let win_right_edge = self.local_seq_no + self.remote_win_len;
+        let win_limit = if win_right_edge >= self.remote_last_seq {
+            win_right_edge - self.remote_last_seq
         } else {
             0
         };
 
-        // compare max bytes allowed by cwnd with max bytes allowed by remote
-        let max_send = capped_send_seq.min(self.cwnd_remaining());
+        // Max amount of octets we can send.
+        let max_send = self.room_for_new(win_limit, effective_mss);
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
@@ -3068,7 +3080,8 @@ impl<'a> Socket<'a> {
                         // the remote got lost.
                         win_limit.min(device_limit)
                     } else {
-                        win_limit.min(device_limit).min(self.cwnd_remaining())
+                        self.room_for_new(win_limit, effective_mss)
+                            .min(device_limit)
                     };
 
                     let offset = self.flight_size();
