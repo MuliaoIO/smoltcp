@@ -467,6 +467,21 @@ mod test {
     }
 
     #[test]
+    fn begins_with_ten_segments() {
+        for (mss, window) in [(536, 5360), (1240, 12_400), (1460, 14_600), (9000, 18_000)] {
+            let mut cubic = Cubic::new();
+            cubic.set_mss(mss);
+            assert_eq!(cubic.window(), window);
+        }
+
+        // Not after a handshake that got lost at first.
+        let mut cubic = Cubic::new();
+        cubic.on_rto(Instant::from_millis(0), 1);
+        cubic.set_mss(1240);
+        assert!(cubic.window() <= 1240);
+    }
+
+    #[test]
     fn slow_start_works() {
         let mut cubic = Cubic::new();
         cubic.set_mss(MSS);
