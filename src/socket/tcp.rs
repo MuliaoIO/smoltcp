@@ -516,6 +516,12 @@ impl Timer {
         }
     }
 
+    fn set_to_ask(&mut self, timestamp: Instant, ask: Option<Duration>) {
+        if let Timer::Retransmit { ask_at, .. } = self {
+            *ask_at = ask.map(|ask| timestamp + ask);
+        }
+    }
+
     fn set_for_fast_retransmit(&mut self) {
         *self = Timer::FastRetransmit
     }
@@ -647,8 +653,11 @@ pub struct Socket<'a> {
     round: Option<TcpSeqNumber>,
     /// Only while `recover` is there, with SACK and a congestion window.
     reduction: Option<Reduction>,
-    /// The last segment was sent once more to ask what has arrived, and this is behind it. Until there is an answer.
+    /// One segment was sent once more to ask what has arrived, and this is behind it. Until there is an answer. It was the
+    /// last one, or the first while losses are being repaired.
     asked: Option<TcpSeqNumber>,
+    /// While losses are being repaired, what we asked with has arrived, and nothing new has been acknowledged since.
+    answered: bool,
     /// The timer has run out, and nothing new has been acknowledged since.
     ran_out: bool,
     /// The last acknowledgement number sent.
@@ -768,6 +777,7 @@ impl<'a> Socket<'a> {
             round: None,
             reduction: None,
             asked: None,
+            answered: false,
             ran_out: false,
             remote_last_ack: None,
             remote_last_win: 0,
@@ -1719,6 +1729,14 @@ impl<'a> Socket<'a> {
         self.sacked.iter().map(|(l, r)| *r - *l).sum()
     }
 
+    /// The same, but only of what was on its way when the loss that is being repaired was found.
+    fn arrived_before_recover(&self) -> usize {
+        let Some(end) = self.recover else { return 0 };
+        (self.sacked.iter().filter(|(l, _)| *l < end))
+            .map(|(l, r)| (*r).min(end) - *l)
+            .sum()
+    }
+
     /// Number of octets thought to be on the way: all in flight, without what has arrived behind a gap and, while
     /// losses are being repaired, without what is lost and was not sent again yet (RFC 6675).
     fn pipe(&self) -> usize {
@@ -1761,7 +1779,13 @@ impl<'a> Socket<'a> {
         // The first segment, sent again after all the others, has arrived. If it is too soon for that, it was the one
         // sent before, late, and tells nothing.
         let half = Duration::from_millis(self.rtte.srtt as u64 / 2);
-        if advanced && !self.tail_lost && self.resent_at.is_some_and(|at| now >= at + half) {
+        let arrived = advanced && self.resent_at.is_some_and(|at| now >= at + half);
+        // We had asked with it, later than all that was sent again. Here nothing is too soon: with all that filled the
+        // queue lost, a round trip takes far less than it did. What else can be on its way has a moment to arrive.
+        if advanced {
+            self.answered = self.asked.is_some_and(|end| end <= self.local_seq_no);
+        }
+        if arrived && !self.answered && !self.tail_lost {
             self.tail_lost = true;
             // If there is no such tail, nothing more is sent again, and the round that is on its way still counts.
             if self.gaps().next().is_some() {
@@ -2282,6 +2306,8 @@ impl<'a> Socket<'a> {
         let mut ack_len = 0;
         let mut ack_of_fin = false;
         let mut ack_all = false;
+        // Whether something has arrived now that was missing before.
+        let mut repaired = false;
         if repr.control != TcpControl::Rst
             && let Some(ack_number) = repr.ack_number
         {
@@ -2629,7 +2655,9 @@ impl<'a> Socket<'a> {
 
             if self.remote_has_sack {
                 let before = self.arrived();
+                let mended = self.arrived_before_recover();
                 self.on_sack(&repr.sack_ranges);
+                repaired = ack_len > 0 || self.arrived_before_recover() > mended;
                 // What was behind a gap and is acknowledged now arrived earlier.
                 let delivered = (ack_len + self.arrived()).saturating_sub(before);
                 let more = self.recover.is_some() && self.more_is_lost(cx.now(), ack_len > 0);
@@ -2674,11 +2702,18 @@ impl<'a> Socket<'a> {
         // The same if what we asked with has arrived and something in front of it has not: that was sent earlier.
         let mut last_arrived_alone = false;
         if let Some(end) = self.asked {
-            last_arrived_alone =
-                end > self.local_seq_no && self.sacked.last().is_some_and(|(_, r)| *r >= end);
+            last_arrived_alone = self.recover.is_none()
+                && end > self.local_seq_no
+                && self.sacked.last().is_some_and(|(_, r)| *r >= end);
             if last_arrived_alone || end <= self.local_seq_no {
                 self.asked = None;
             }
+        }
+        // What was sent before it may be right behind, if the line had only stood still. Something new that arrives was sent
+        // after that, and does not put it off.
+        if self.recover.is_some() && self.answered && repaired {
+            let quarter = Duration::from_micros(self.rtte.srtt as u64 * 250);
+            self.timer.set_to_ask(cx.now(), Some(quarter));
         }
         if self.recover.is_none() && (last_arrived_alone || self.arrived() > 3 * self.remote_mss) {
             self.timer.set_for_fast_retransmit();
@@ -2981,6 +3016,15 @@ impl<'a> Socket<'a> {
         if self.timer.should_ask(cx.now()) && self.recover.is_none() && !self.sacked.is_empty() {
             self.timer.set_for_fast_retransmit();
         }
+        // What we asked with has arrived, and what was sent again before it has not: it was lost once more, and goes again,
+        // all of it. With a question for each that is missing the timer would begin anew each time, and never run out.
+        if self.timer.should_ask(cx.now()) && self.recover.is_some() && self.answered {
+            self.answered = false;
+            self.tail_lost = true;
+            self.resent = self.local_seq_no;
+            self.round = None;
+            self.timer.set_to_ask(cx.now(), self.patience());
+        }
 
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
@@ -3043,6 +3087,8 @@ impl<'a> Socket<'a> {
                 self.recover = Some(self.remote_last_seq);
                 self.resent = self.local_seq_no;
                 self.resent_at = None;
+                self.asked = None;
+                self.answered = false;
                 self.tail_lost = false;
                 self.round = None;
                 // The controller has added three segments, for the ACKs that told of the loss.
@@ -3377,7 +3423,7 @@ impl<'a> Socket<'a> {
         if asking {
             net_debug!("asking what has arrived");
             let end = repr.seq_number + repr.payload.len();
-            self.asked = self.recover.is_none().then_some(end);
+            self.asked = Some(end);
             self.rtte.on_ask();
         }
         // Whatever it was that went now, there will be an answer to it. And to ask is done once, also if it was empty.
