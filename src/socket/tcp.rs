@@ -159,6 +159,9 @@ const RTTE_MIN_RTO: u16 = 1000;
 // seconds
 const RTTE_MAX_RTO: u16 = 60_000;
 
+/// Of so many that we had to ask for, one after the other, the last is measured after all.
+const RTTE_MAX_UNSURE: u8 = 3;
+
 /// Convert a user-supplied RTO to milliseconds, clamped to a usable range.
 fn rto_millis(duration: Duration) -> u16 {
     duration.total_millis().clamp(1, RTTE_MAX_RTO as u64) as u16
@@ -183,6 +186,8 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    /// So many in succession were not measured because we had to ask.
+    unsure: u8,
 }
 
 impl Default for RttEstimator {
@@ -197,6 +202,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            unsure: 0,
         }
     }
 }
@@ -243,6 +249,7 @@ impl RttEstimator {
         self.rto = (self.srtt + margin).clamp(self.min_rto as u32, RTTE_MAX_RTO as u32) as u16;
 
         self.rto_count = 0;
+        self.unsure = 0;
 
         tcp_trace!(
             "rtte: sample={:?} srtt={:?} rttvar={:?} rto={:?}",
@@ -296,6 +303,18 @@ impl RttEstimator {
         }
     }
 
+    /// Like [`Self::on_retransmit`]: nobody can tell which of the two is answered (Karn). But on a line that has become
+    /// slower it is so each time. Nothing would be measured any more, and all that goes alone would go twice for ever. So
+    /// one of several in a row counts from when it went first, which is too long at worst.
+    fn on_ask(&mut self) {
+        if self.timestamp.is_some() {
+            self.unsure = self.unsure.saturating_add(1);
+            if self.unsure < RTTE_MAX_UNSURE {
+                self.timestamp = None;
+            }
+        }
+    }
+
     fn on_retransmit(&mut self) {
         if self.timestamp.is_some() {
             tcp_trace!("rtte: abort sampling due to retransmit");
@@ -312,6 +331,8 @@ enum Timer {
     },
     Retransmit {
         expires_at: Instant,
+        /// When to ask before that, with one segment, what has arrived. Once only: [`Socket::patience`].
+        ask_at: Option<Instant>,
     },
     FastRetransmit,
     ZeroWindowProbe {
@@ -400,10 +421,14 @@ impl Timer {
 
     fn should_retransmit(&self, timestamp: Instant) -> bool {
         match *self {
-            Timer::Retransmit { expires_at } if timestamp >= expires_at => true,
+            Timer::Retransmit { expires_at, .. } if timestamp >= expires_at => true,
             Timer::FastRetransmit => true,
             _ => false,
         }
+    }
+
+    fn should_ask(&self, timestamp: Instant) -> bool {
+        matches!(*self, Timer::Retransmit { ask_at: Some(at), .. } if timestamp >= at)
     }
 
     fn should_close(&self, timestamp: Instant) -> bool {
@@ -429,7 +454,9 @@ impl Timer {
                 keep_alive_at: None,
             } => PollAt::Ingress,
             Timer::ZeroWindowProbe { expires_at, .. } => PollAt::Time(expires_at),
-            Timer::Retransmit { expires_at, .. } => PollAt::Time(expires_at),
+            Timer::Retransmit { expires_at, ask_at } => {
+                PollAt::Time(ask_at.map_or(expires_at, |at| at.min(expires_at)))
+            }
             Timer::FastRetransmit => PollAt::Now,
             Timer::Close { expires_at } => PollAt::Time(expires_at),
         }
@@ -461,7 +488,7 @@ impl Timer {
         }
     }
 
-    fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration) {
+    fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration, ask: Option<Duration>) {
         match *self {
             Timer::Idle { .. }
             | Timer::FastRetransmit
@@ -469,9 +496,16 @@ impl Timer {
             | Timer::ZeroWindowProbe { .. } => {
                 *self = Timer::Retransmit {
                     expires_at: timestamp + delay,
+                    ask_at: ask.map(|ask| timestamp + ask),
                 }
             }
             Timer::Close { .. } => (),
+        }
+    }
+
+    fn set_asked(&mut self) {
+        if let Timer::Retransmit { ask_at, .. } = self {
+            *ask_at = None;
         }
     }
 
@@ -606,6 +640,10 @@ pub struct Socket<'a> {
     round: Option<TcpSeqNumber>,
     /// Only while `recover` is there, with SACK and a congestion window.
     reduction: Option<Reduction>,
+    /// The last segment was sent once more to ask what has arrived, and this is behind it. Until there is an answer.
+    asked: Option<TcpSeqNumber>,
+    /// The timer has run out, and nothing new has been acknowledged since.
+    ran_out: bool,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -722,6 +760,8 @@ impl<'a> Socket<'a> {
             tail_lost: false,
             round: None,
             reduction: None,
+            asked: None,
+            ran_out: false,
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
@@ -1104,6 +1144,8 @@ impl<'a> Socket<'a> {
         self.rewound_from = None;
         self.sacked.clear();
         self.recover = None;
+        self.asked = None;
+        self.ran_out = false;
         self.reduction = None;
         self.remote_last_ack = None;
         self.remote_last_win = 0;
@@ -1613,6 +1655,56 @@ impl<'a> Socket<'a> {
         } else {
             room.min(waiting)
         }
+    }
+
+    /// How long nothing new may be acknowledged, with something on its way, until one segment goes that can only be answered (Tail Loss
+    /// Probe, RFC 8985, 7). When the ACK of all that fits into the window is lost, or the last segments are, nothing else
+    /// comes that would tell of it, and the timer may have a hundred times as long to run as the line is.
+    fn patience(&self) -> Option<Duration> {
+        // After the timer has run out, it is the one to go by: until something new is acknowledged, and all that was on
+        // its way has been sent again. Whoever is not there gets it no more often than before.
+        if !self.rtte.have_measurement
+            || !self.remote_has_sack
+            || self.ran_out
+            || self.rewound_from.is_some()
+            || matches!(self.state, State::SynSent | State::SynReceived)
+        {
+            return None;
+        }
+        let (srtt, rttvar) = (self.rtte.srtt as u64, self.rtte.rttvar as u64);
+        let mut wait = Duration::from_millis(2 * srtt + 2 * rttvar + RTTE_MIN_MARGIN as u64);
+        // One alone is not acknowledged at once. An end that waits longer than ours with that gets it twice, until it is
+        // measured: [`RttEstimator::on_ask`].
+        if self.flight_size() <= self.remote_mss {
+            wait += ACK_DELAY_DEFAULT;
+        }
+        // On a long line the answer would only come when the timer has run out.
+        let answered = wait + Duration::from_millis(srtt);
+        (answered < self.rtte.retransmission_timeout()).then_some(wait)
+    }
+
+    /// What to ask with, if it is time to: where in the flight, and how many octets of it.
+    fn to_ask(&self, now: Instant, effective_mss: usize) -> Option<(usize, usize)> {
+        if !self.timer.should_ask(now) || self.flight_size() == 0 {
+            return None;
+        }
+        // Without the FIN.
+        let data = self.flight_size().min(self.tx_buffer.len());
+        Some(match self.recover {
+            // The first that is missing has been sent again already, and nothing moves on without it.
+            Some(_) => {
+                // Behind it: the other end may say that it has this very one, and not acknowledge it.
+                let gap = (self.sacked.iter())
+                    .find(|(l, _)| *l > self.local_seq_no)
+                    .map_or(data, |(l, _)| *l - self.local_seq_no);
+                (0, gap.min(effective_mss))
+            }
+            // The last of all: if it arrives and others have not, those are lost, and the answer says which.
+            None => {
+                let len = data.min(effective_mss);
+                (data - len, len)
+            }
+        })
     }
 
     /// Number of octets that arrived behind a gap.
@@ -2511,6 +2603,10 @@ impl<'a> Socket<'a> {
                 }
             };
 
+            if ack_number > self.local_seq_no {
+                self.ran_out = false;
+            }
+
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
             self.local_seq_no = ack_number;
@@ -2555,7 +2651,8 @@ impl<'a> Socket<'a> {
                 } else if ack_len > 0 {
                     // (5.3) ACK of new data in ESTABLISHED state restart the retransmit timer.
                     let rto = self.rtte.retransmission_timeout();
-                    self.timer.set_for_retransmit(cx.now(), rto);
+                    self.timer
+                        .set_for_retransmit(cx.now(), rto, self.patience());
                 }
             }
             Timer::Idle { .. } => {
@@ -2567,7 +2664,16 @@ impl<'a> Socket<'a> {
 
         // More than three segments behind a gap have arrived: it is a loss, even if most of the ACKs that would have
         // said so one by one were lost themselves.
-        if self.recover.is_none() && self.arrived() > 3 * self.remote_mss {
+        // The same if what we asked with has arrived and something in front of it has not: that was sent earlier.
+        let mut last_arrived_alone = false;
+        if let Some(end) = self.asked {
+            last_arrived_alone =
+                end > self.local_seq_no && self.sacked.last().is_some_and(|(_, r)| *r >= end);
+            if last_arrived_alone || end <= self.local_seq_no {
+                self.asked = None;
+            }
+        }
+        if self.recover.is_none() && (last_arrived_alone || self.arrived() > 3 * self.remote_mss) {
             self.timer.set_for_fast_retransmit();
         }
 
@@ -2712,6 +2818,10 @@ impl<'a> Socket<'a> {
 
         let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
         let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
+
+        if self.to_ask(cx.now(), effective_mss).is_some() {
+            return true;
+        }
 
         // Have we sent data that hasn't been ACKed yet?
         let data_in_flight = self.remote_last_seq != self.local_seq_no;
@@ -2860,6 +2970,11 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .pre_transmit(cx.now());
 
+        // Something has arrived behind a gap, and what is missing had time enough: that needs no asking.
+        if self.timer.should_ask(cx.now()) && self.recover.is_none() && !self.sacked.is_empty() {
+            self.timer.set_for_fast_retransmit();
+        }
+
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
@@ -2903,6 +3018,8 @@ impl<'a> Socket<'a> {
                 self.sacked.clear();
                 self.recover = None;
                 self.reduction = None;
+                self.asked = None;
+                self.ran_out = true;
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -3016,6 +3133,7 @@ impl<'a> Socket<'a> {
 
         let mut is_zero_window_probe = false;
         let mut resending = None;
+        let mut asking = false;
 
         #[cfg_attr(
             not(feature = "segmentation-offload"),
@@ -3077,6 +3195,12 @@ impl<'a> Socket<'a> {
                     repr.seq_number = at;
                     repr.payload = self.tx_buffer.get_allocated(offset, effective_mss.min(len));
                     resending = Some(at);
+
+                    offset
+                } else if let Some((offset, len)) = self.to_ask(cx.now(), effective_mss) {
+                    repr.seq_number = self.local_seq_no + offset;
+                    repr.payload = self.tx_buffer.get_allocated(offset, len);
+                    asking = true;
 
                     offset
                 } else {
@@ -3243,6 +3367,17 @@ impl<'a> Socket<'a> {
             }
         }
 
+        if asking {
+            net_debug!("asking what has arrived");
+            let end = repr.seq_number + repr.payload.len();
+            self.asked = self.recover.is_none().then_some(end);
+            self.rtte.on_ask();
+        }
+        // Whatever it was that went now, there will be an answer to it. And to ask is done once, also if it was empty.
+        if (asking || repr.segment_len() > 0) && self.timer.should_ask(cx.now()) {
+            self.timer.set_asked();
+        }
+
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
         self.timer.rewind_keep_alive(cx.now(), self.keep_alive);
@@ -3300,7 +3435,8 @@ impl<'a> Socket<'a> {
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.
             let rto = self.rtte.retransmission_timeout();
-            self.timer.set_for_retransmit(cx.now(), rto);
+            self.timer
+                .set_for_retransmit(cx.now(), rto, self.patience());
         }
 
         if self.state == State::Closed {
@@ -3719,6 +3855,7 @@ mod test {
         s.remote_seq_no = REMOTE_SEQ + 1 + 1;
         s.timer = Timer::Retransmit {
             expires_at: Instant::from_millis_const(1000),
+            ask_at: None,
         };
         s
     }
@@ -11746,11 +11883,11 @@ mod test {
         const RTO: Duration = Duration::from_millis(100);
         let mut r = Timer::new();
         assert!(!r.should_retransmit(Instant::from_secs(1)));
-        r.set_for_retransmit(Instant::from_millis(1000), RTO);
+        r.set_for_retransmit(Instant::from_millis(1000), RTO, None);
         assert!(!r.should_retransmit(Instant::from_millis(1000)));
         assert!(!r.should_retransmit(Instant::from_millis(1050)));
         assert!(r.should_retransmit(Instant::from_millis(1101)));
-        r.set_for_retransmit(Instant::from_millis(1101), RTO);
+        r.set_for_retransmit(Instant::from_millis(1101), RTO, None);
         assert!(!r.should_retransmit(Instant::from_millis(1101)));
         assert!(!r.should_retransmit(Instant::from_millis(1150)));
         assert!(!r.should_retransmit(Instant::from_millis(1200)));
