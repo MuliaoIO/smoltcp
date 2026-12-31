@@ -8461,6 +8461,40 @@ mod test {
         recv_nothing!(s, time 1219);
     }
 
+    /// All in flight but the last was lost, and is sent again from the first on. Each ACK lets one more go than has arrived:
+    /// it is twice as much each time, until it is as much as the window. If we send only after all of the ACKs came, it is
+    /// the same until half of the window is in use, and from there on one more for all of them.
+    #[test]
+    fn test_acks_that_come_together_let_as_much_go_until_half_the_window() {
+        const MSS: usize = 3;
+        for (together, all) in [
+            (false, [1, 3, 6, 12, 20, 20, 20]),
+            (true, [1, 3, 6, 11, 12, 13, 14]),
+        ] {
+            let mut r = Reduction {
+                window: 20 * MSS,
+                before: 40 * MSS,
+                delivered: MSS,
+                sent: 0,
+                room: 0,
+            };
+            let mut went = vec![1];
+            for _ in 0..6 {
+                let on_way = *went.last().unwrap();
+                let mut now = 0;
+                for left in (0..on_way).rev() {
+                    r.on_ack(MSS, true, (left + now) * MSS, MSS);
+                    while r.room > 0 && (!together || left == 0) {
+                        r.on_send(MSS, MSS);
+                        now += 1;
+                    }
+                }
+                went.push(now);
+            }
+            assert_eq!(went, all, "together: {together}");
+        }
+    }
+
     /// The other end has the first one, it says, and does not acknowledge it. There is no gap in front of that.
     #[test]
     fn test_asks_once_when_told_that_the_first_arrived() {
