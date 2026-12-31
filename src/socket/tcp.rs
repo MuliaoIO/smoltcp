@@ -7876,7 +7876,7 @@ mod test {
         TcpRepr {
             seq_number: LOCAL_SEQ + 1 + 3 * i,
             ack_number: Some(REMOTE_SEQ + 1),
-            payload: &b"aaabbbcccdddeeefffggghhhiiijjj"[3 * i..3 * i + 3],
+            payload: &b"aaabbbcccdddeeefffggghhhiiijjjkkklllmmmnnnooo"[3 * i..3 * i + 3],
             ..RECV_TEMPL
         }
     }
@@ -8230,6 +8230,215 @@ mod test {
             }
             assert_eq!(went, all, "together: {together}");
         }
+    }
+
+    /// All that was sent again is lost too, and of the first of it we ask. It was sent later than the others: when it has
+    /// arrived and they have not, they are lost, and go all at once. Not one with each question.
+    #[test]
+    fn test_all_that_was_lost_again_goes_after_one_question() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(1, 2), (3, 4), (5, 8)]));
+        recv!(s, time 1020, [segment(0), segment(2), segment(4)]);
+        recv_nothing!(s, time 1084);
+        recv!(s, time 1085, [segment(0)]);
+        // One more of those that were on their way. It says nothing of what was sent again.
+        send!(s, time 1090, sack(0, &[(8, 9), (1, 2), (3, 4)]));
+        recv_nothing!(s, time 1090);
+        send!(s, time 1105, sack(2, &[(3, 4), (5, 9)]));
+        recv_nothing!(s, time 1109);
+        recv!(s, time 1110, [segment(2), segment(4), segment(9)]);
+        // These are lost for the third time, but for one: it is the same again.
+        send!(s, time 1130, sack(2, &[(9, 10), (3, 4), (5, 9)]));
+        recv_nothing!(s, time 1174);
+        recv!(s, time 1175, [segment(2)]);
+        // Nothing waits in the queue any more: the answer is there far sooner than ever before.
+        send!(s, time 1176, sack(4, &[(5, 10)]));
+        recv_nothing!(s, time 1180);
+        recv!(s, time 1181, [segment(4)]);
+        send!(s, time 1182, sack(10, &[]));
+        recv_nothing!(s, time 1600);
+    }
+
+    /// The line stood still after the question, and lets all go then. What arrives first is what was sent again first, long
+    /// enough after the question to be its answer, and the others are right behind it. Nothing is lost.
+    #[test]
+    fn test_what_is_right_behind_the_answer_does_not_go_again() {
+        // The next one acknowledges more, or says only that something else has arrived.
+        for next in [sack(4, &[(5, 10)]), sack(2, &[(3, 10)])] {
+            let mut s = socket_on_a_short_line(10);
+            send!(s, time 1020, sack(0, &[(1, 2), (3, 4), (5, 10)]));
+            recv!(s, time 1020, [segment(0), segment(2), segment(4)]);
+            recv!(s, time 1085, [segment(0)]);
+            send!(s, time 1180, sack(2, &[(3, 4), (5, 10)]));
+            recv_nothing!(s, time 1184);
+            send!(s, time 1184, next);
+            recv_nothing!(s, time 1188);
+            send!(s, time 1188, sack(10, &[]));
+            recv_nothing!(s, time 1600);
+        }
+    }
+
+    /// As before, but more is on its way than what went before the question: when that is silent for a moment, it says nothing.
+    #[test]
+    fn test_what_goes_after_the_answer_is_not_lost_yet() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(1, 2), (3, 4), (5, 9)]));
+        recv!(s, time 1020, [segment(0), segment(2), segment(4)]);
+        recv!(s, time 1085, [segment(0)]);
+        send!(s, time 1180, sack(2, &[(3, 4), (5, 9)]));
+        send!(s, time 1181, sack(4, &[(5, 9)]));
+        recv!(s, time 1181, [segment(9)]);
+        recv_nothing!(s, time 1200);
+        send!(s, time 1201, sack(10, &[]));
+        recv_nothing!(s, time 1600);
+    }
+
+    /// While losses are being repaired a little is written every few moments, and all of that arrives. That says nothing of
+    /// what was sent again before the question, and does not put it off.
+    #[test]
+    fn test_what_is_written_meanwhile_does_not_put_off_the_repair() {
+        const MSS: usize = 100;
+        const TRIP: i64 = 40;
+        let mut s = socket_established_with_buffer_sizes(4000, 64);
+        s.remote_mss = MSS;
+        s.remote_has_sack = true;
+        s.remote_win_len = 4000;
+        s.remote_win_scale = Some(5);
+        s.set_nagle_enabled(false);
+        s.set_min_rto(Duration::from_millis(200));
+        s.rtte.sample(TRIP as u32);
+        s.send_slice(&[7; 10 * MSS]).unwrap();
+        let first = LOCAL_SEQ + 1;
+        // Segments 0, 2 and 4 are lost, and 2 and 4 once more.
+        let mut missing = vec![0, 2 * MSS, 4 * MSS];
+        let mut lose = vec![0, 2 * MSS, 4 * MSS, 2 * MSS, 4 * MSS];
+        let (mut acks, mut again) = (std::collections::VecDeque::new(), Vec::new());
+        let mut end = 0;
+        for ms in 1000..1600 {
+            while acks.front().is_some_and(|(at, _)| *at <= ms) {
+                let (_, ack) = acks.pop_front().unwrap();
+                send(&mut s, Instant::from_millis(ms), &ack);
+            }
+            if ms > 1000 && ms % 8 == 0 {
+                s.send_slice(b"few").unwrap();
+            }
+            s.cx.set_now(Instant::from_millis(ms));
+            loop {
+                let mut went = None;
+                s.socket
+                    .dispatch(&mut s.cx, |_, _, (_, r)| {
+                        went = Some((r.seq_number - first, r.payload.len()));
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                let Some((at, len)) = went.filter(|(_, len)| *len > 0) else {
+                    break;
+                };
+                if at < end {
+                    again.push((ms, at / MSS));
+                }
+                end = end.max(at + len);
+                if let Some(i) = lose.iter().position(|l| *l == at) {
+                    lose.remove(i);
+                    continue;
+                }
+                missing.retain(|l| *l != at);
+                // What has arrived, between those that are missing.
+                let mut ranges = [None; 3];
+                for (i, l) in missing.iter().enumerate() {
+                    let r = missing.get(i + 1).copied().unwrap_or(end);
+                    let at = |n: usize| (first + n).0 as u32;
+                    ranges[i] = (r > l + MSS).then(|| (at(l + MSS), at(r)));
+                }
+                let ack = TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(first + missing.first().copied().unwrap_or(end)),
+                    sack_ranges: ranges,
+                    ..SEND_TEMPL
+                };
+                acks.push_back((ms + TRIP, ack));
+            }
+        }
+        // The question goes with the first that is missing, and a quarter of a round trip after its answer the others.
+        assert_eq!(
+            again,
+            [(1040, 0), (1040, 2), (1040, 4), (1205, 2), (1255, 4)]
+        );
+    }
+
+    /// The question was answered, and that was the end of the repair. It says nothing of the next loss.
+    #[test]
+    fn test_an_answer_from_the_last_repair_is_forgotten() {
+        let mut s = socket_on_a_short_line(9);
+        send!(s, time 1020, sack(0, &[(1, 9)]));
+        recv!(s, time 1020, [segment(0)]);
+        recv!(s, time 1085, [segment(0)]);
+        send!(s, time 1105, sack(9, &[]));
+        s.send_slice(b"jjjkkklllmmmnnnooo").unwrap();
+        recv!(s, time 1200, [segment(9), segment(10), segment(11), segment(12), segment(13), segment(14)]);
+        send!(s, time 1220, sack(9, &[(10, 14)]));
+        recv!(s, time 1220, [segment(9)]);
+        send!(s, time 1221, sack(9, &[(10, 15)]));
+        recv_nothing!(s, time 1239);
+        send!(s, time 1240, sack(15, &[]));
+        recv_nothing!(s, time 1600);
+    }
+
+    /// What had gone before the question, and arrives only behind its answer, says nothing of what went again after it.
+    #[test]
+    fn test_what_went_before_the_question_tells_nothing_later() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(1, 2), (3, 4), (5, 10)]));
+        recv!(s, time 1020, [segment(0), segment(2), segment(4)]);
+        s.send_slice(b"kkklllmmmnnnooo").unwrap();
+        recv!(s, time 1020, [segment(10), segment(11), segment(12), segment(13), segment(14)]);
+        recv!(s, time 1085, [segment(0)]);
+        // There is room for one of the two, and with the next ACK for the other.
+        s.reduction = Some(Reduction {
+            window: 6 * 3,
+            before: 10 * 3,
+            delivered: 0,
+            sent: 0,
+            room: 0,
+        });
+        send!(s, time 1105, sack(2, &[(3, 4), (5, 10)]));
+        recv!(s, time 1110, [segment(2)]);
+        send!(s, time 1111, sack(2, &[(3, 4), (5, 15)]));
+        recv!(s, time 1111, [segment(4)]);
+        send!(s, time 1125, sack(15, &[]));
+        recv_nothing!(s, time 1600);
+    }
+
+    /// We asked with the last segment, and before there is an answer it shows that others are lost. That what we asked with
+    /// is acknowledged in the end says nothing of what was sent again since.
+    #[test]
+    fn test_a_question_from_before_the_loss_is_forgotten() {
+        let mut s = socket_on_a_short_line(10);
+        recv!(s, time 1075, [segment(9)]);
+        s.send_slice(b"kkklllmmmnnnooo").unwrap();
+        recv!(s, time 1076, [segment(10), segment(11), segment(12), segment(13), segment(14)]);
+        send!(s, time 1077, sack(0, &[(1, 5)]));
+        recv!(s, time 1077, [segment(0)]);
+        send!(s, time 1085, sack(0, &[(11, 14), (1, 5)]));
+        recv!(s, time 1085, [segment(5), segment(6), segment(7), segment(8), segment(9), segment(10)]);
+        send!(s, time 1095, sack(10, &[(11, 14)]));
+        recv!(s, time 1095, [segment(14)]);
+        send!(s, time 1105, sack(15, &[]));
+        recv_nothing!(s, time 1600);
+    }
+
+    /// The first had arrived already when we asked, and the ACK of it is only late, as those of the others are.
+    #[test]
+    fn test_what_was_only_late_does_not_go_again() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(1, 2), (3, 4), (5, 10)]));
+        recv!(s, time 1020, [segment(0), segment(2), segment(4)]);
+        recv!(s, time 1095, [segment(0)]);
+        send!(s, time 1097, sack(2, &[(3, 4), (5, 10)]));
+        recv_nothing!(s, time 1097);
+        send!(s, time 1098, sack(4, &[(5, 10)]));
+        send!(s, time 1098, sack(10, &[]));
+        recv_nothing!(s, time 1600);
     }
 
     /// The other end has the first one, it says, and does not acknowledge it. There is no gap in front of that.
