@@ -384,8 +384,15 @@ impl Reduction {
                 .saturating_sub(self.sent)
                 .next_multiple_of(mss)
         } else {
-            let behind = self.delivered.saturating_sub(self.sent).max(delivered);
-            let room = (behind + if advanced { mss } else { 0 }).min(self.window - pipe);
+            // What the ACKs before this one made room for may not have gone yet, if they came together.
+            let sent = self.sent + self.room;
+            let behind = self.delivered.saturating_sub(sent).max(delivered);
+            // One segment more for each ACK makes it twice as much from one round to the next. Of those that come together
+            // only the first brings one once half of the window is in use: all of it goes at once, into a queue that has
+            // been full, and one lost there makes the window smaller again.
+            let is_more = advanced && (self.room == 0 || pipe + self.room < self.window / 2);
+            let more = behind + if is_more { mss } else { 0 };
+            let room = (self.room + more).min(self.window - pipe);
             room - room % mss
         };
         if self.sent == 0 {
