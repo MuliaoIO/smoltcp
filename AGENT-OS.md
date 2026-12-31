@@ -54,18 +54,18 @@ random, packets are lost only by a queue that is full.
 
 | Mbit/s, there and back | queue | lost at random | one stream: upstream | here | | two streams: upstream | here | |
 |---|---|---|---|---|---|---|---|---|
-| 36, 20 ms | 64 KB | none | 1996 | 4118 | 2.06 times | 2905 | 4243 | 1.46 times |
-| 36, 20 ms | 256 KB | none | 2104 | 4118 | 1.96 times | 3395 | 4239 | 1.25 times |
+| 36, 20 ms | 64 KB | none | 1996 | 4118 | 2.06 times | 2905 | 4245 | 1.46 times |
+| 36, 20 ms | 256 KB | none | 2104 | 4117 | 1.96 times | 3395 | 4245 | 1.25 times |
 | 36, 20 ms | 1 MB | none | 3857 | 4118 | 1.07 times | 3638 | 4237 | 1.16 times |
-| 36, 50 ms | 64 KB | none | 1036 | 3682 | 3.55 times | 2147 | 3871 | 1.80 times |
-| 36, 50 ms | 256 KB | none | 1646 | 3667 | 2.23 times | 2456 | 4131 | 1.68 times |
+| 36, 50 ms | 64 KB | none | 1036 | 3682 | 3.55 times | 2147 | 3926 | 1.83 times |
+| 36, 50 ms | 256 KB | none | 1646 | 3667 | 2.23 times | 2456 | 4110 | 1.67 times |
 | 36, 50 ms | 1 MB | none | 3257 | 3740 | 1.15 times | 3791 | 4075 | 1.07 times |
-| 200, 20 ms | 64 KB | none | 2537 | 9869 | 3.89 times | 6116 | 16318 | 2.67 times |
+| 200, 20 ms | 64 KB | none | 2537 | 9869 | 3.89 times | 6116 | 16701 | 2.73 times |
 | 200, 20 ms | 256 KB | none | 13190 | 17152 | 1.30 times | 10618 | 20902 | 1.97 times |
 | 200, 20 ms | 1 MB | none | 13190 | 17152 | 1.30 times | 17954 | 20836 | 1.16 times |
 | 200, 100 ms | 64 KB | none | 1035 | 1038 | 1.00 times | 2006 | 2086 | 1.04 times |
 | 10, 60 ms | 64 KB | none | 514 | 1111 | 2.16 times | 878 | 1149 | 1.31 times |
-| 10, 60 ms | 256 KB | none | 522 | 1046 | 2.00 times | 909 | 1157 | 1.27 times |
+| 10, 60 ms | 256 KB | none | 522 | 1045 | 2.00 times | 909 | 1153 | 1.27 times |
 | 36, 50 ms | 1 MB | 0.1% | 1617 | 2456 | 1.52 times | 2879 | 3457 | 1.20 times |
 | 36, 50 ms | 1 MB | 1% | 348 | 481 | 1.38 times | 650 | 890 | 1.37 times |
 
@@ -73,6 +73,11 @@ random, packets are lost only by a queue that is full.
 
 The runs of one line differ. The slowest of all against upstream's of the same number had 0.74 times as much:
 36 Mbit/s, 50 ms, a queue of 1 MB, one stream, 1% lost at random.
+
+Without congestion control, as with the default features, many streams that fill one queue are slower since we ask before
+the timer runs out (`patience`, below): on `netsim_multiflow`, with seven sets of seeds, 16 streams by 5 %, 32 by 13 % and
+64 by 23 %. Nothing holds them back there, a third of all is lost, and whoever sends all again gets the most. With CUBIC
+there is no such difference. Agent OS has CUBIC.
 
 It is a simulator: no line of the real world has been measured for this table.
 
@@ -100,6 +105,7 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `tcp.rs`, `Reduction` | while losses are being repaired, as much goes as arrives (Proportional Rate Reduction, RFC 9937) | all that the losses made room for went at once, into the queue that had just been full | `test_sack_repairs_no_faster_than_segments_arrive`, `test_reduction_is_spread_over_all_that_arrives`, `test_sack_an_empty_ack_takes_no_room`, `netsim_queue_filled_by_oneself` |
 | `tcp.rs`, `more_is_lost`, `tail_lost` | when what was sent again has arrived, and what was sent before it has not, that is lost too (RFC 8985, without a time for each segment) | nothing arrives behind a tail that is lost as a whole, so no SACK tells of it: it waited for the timer | `test_sack_a_lost_tail_is_repaired_without_the_timer` |
 | `tcp.rs`, `more_is_lost`, `round` | when more than three segments have arrived that were sent after the repair, what is still missing was lost again (RFC 8985) | each segment was sent again once, and then waited for the timer | `test_sack_a_segment_lost_twice_is_repaired_without_the_timer`, `test_sack_a_later_segment_lost_twice_is_repaired_without_the_timer`, `netsim_queue_filled_by_oneself` |
+| `tcp.rs`, `patience`, `to_ask`, `asked`, `ran_out`, `on_ask` | when nothing new has been acknowledged for about two round trips, one segment goes once more to ask what has arrived (Tail Loss Probe, RFC 8985, 7) | the ACK that spoke for all was lost, or the last segments were: nothing else comes that would tell, and both ends wait for a timer that may be a hundred times as long as the line | `test_asks_when_the_ack_of_all_is_lost`, `test_asks_when_the_last_segments_are_lost`, `test_asks_with_one_that_was_alone`, `test_asks_with_a_fin_that_was_alone`, `test_a_gap_that_stays_is_a_loss`, `test_asks_with_the_first_while_losses_are_repaired`, `test_asks_once`, `test_asks_once_when_told_that_the_first_arrived`, `test_asks_once_when_the_ack_ends_in_what_arrived`, `test_asks_once_with_an_empty_segment`, `test_does_not_ask_after_the_timer_has_run_out`, `test_does_not_ask_until_all_was_sent_again`, `test_to_ask_is_not_to_send_less`, `test_learns_that_the_line_is_slower`, `test_does_not_ask_if_the_answer_would_be_late`, `netsim_one_ack_for_all` |
 | `tcp.rs`, `process`, LAST-ACK | with data still in front of the FIN, an ACK of nothing new is one like any other | it was answered and forgotten: a window that opened again was not seen, nor what a SACK told of, and the timer had to do both | `test_last_ack_goes_on_when_the_window_opens_again`, `test_last_ack_repairs_what_got_lost` |
 | `tcp/congestion/cubic.rs`, `set_mss` | a connection begins with ten segments (RFC 6928) | it was 2048 octets, less than two segments of the usual size, and all that is short was waiting for round trips | `begins_with_ten_segments` |
 | `tcp/congestion/cubic.rs`, `on_ack` | slow start ends at `ssthresh`, also within one ACK | one ACK may speak for many segments, most of all after a timeout, and all of them took the window past it | `slow_start_ends_at_ssthresh` |
