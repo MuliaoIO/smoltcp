@@ -45,6 +45,7 @@ fn netsim() {
                     rtt: Box::new(move |_| rtt),
                     loss,
                     syns_lost: 0,
+                    at_once: 1,
                     bytes: BYTES,
                     seed_a_to_b: 0,
                     seed_b_to_a: 1,
@@ -101,6 +102,7 @@ fn netsim_multiflow() {
                 }),
                 loss: wire_loss,
                 syns_lost: 0,
+                at_once: 1,
                 bytes: bytes_per_flow,
                 seed_a_to_b: (i * 2) as u64,
                 seed_b_to_a: (i * 2 + 1) as u64,
@@ -160,6 +162,7 @@ fn netsim_queue_filled_by_oneself() {
             rtt: Box::new(move |_| Duration::from_millis(rtt)),
             loss,
             syns_lost: 0,
+            at_once: 1,
             bytes: bytes << 20,
             seed_a_to_b: 1000 * seed + 2 * i,
             seed_b_to_a: 1000 * seed + 2 * i + 1,
@@ -204,6 +207,7 @@ fn netsim_lost_syn() {
                 rtt: Box::new(|_| Duration::from_millis(50)),
                 loss: 0.0,
                 syns_lost,
+                at_once: 1,
                 bytes,
                 seed_a_to_b: 0,
                 seed_b_to_a: 1,
@@ -234,6 +238,7 @@ fn netsim_nothing_crosses_twice() {
                 rtt: Box::new(move |_| Duration::from_millis(rtt)),
                 loss: 0.0,
                 syns_lost: 0,
+                at_once: 1,
                 bytes: 8 << 20,
                 seed_a_to_b: 0,
                 seed_b_to_a: 1,
@@ -247,6 +252,37 @@ fn netsim_nothing_crosses_twice() {
     }
 }
 
+/// The other end takes all that has come together, and answers with one ACK. When that is lost, nothing moves until the
+/// timer runs out, and the line is a thousand times as fast.
+#[cfg(feature = "socket-tcp-cubic")]
+#[test]
+fn netsim_one_ack_for_all() {
+    let seconds = |loss, seeds: u64| {
+        let one = |seed| {
+            let r = run_test(TestSpec {
+                nagle: false,
+                flows: vec![FlowSpec {
+                    rtt: Box::new(|_| Duration::from_millis(1)),
+                    loss,
+                    syns_lost: 0,
+                    at_once: 1000,
+                    bytes: 20 << 20,
+                    seed_a_to_b: 2 * seed,
+                    seed_b_to_a: 2 * seed + 1,
+                }],
+                buffer: 512 * 1024,
+                bandwidth: 1_000_000_000 / 8,
+                capacity: 1 << 20,
+            });
+            r.seconds
+        };
+        (0..seeds).map(one).sum::<f64>() / seeds as f64
+    };
+    let (none, one_in_100) = (seconds(0.0, 1), seconds(0.01, 10));
+    assert!(none < 0.25, "{none}");
+    assert!(one_in_100 < 5.0, "{one_in_100}");
+}
+
 /// Per-flow workload spec. One per flow.
 struct FlowSpec {
     /// Called once per side when constructing the flow, with each side's seeded RNG.
@@ -256,6 +292,8 @@ struct FlowSpec {
     loss: f64,
     /// How many of the SYNs from B, who connects and sends, get lost.
     syns_lost: usize,
+    /// What arrives within so many microseconds is looked at together, as by a program that was asleep.
+    at_once: u64,
     /// Target receive byte count. Loop runs until every flow has hit its target.
     bytes: usize,
     /// Seed for the A->B wire's loss RNG.
@@ -332,12 +370,14 @@ fn run_test(case: TestSpec) -> TestResult {
             rtt_a_to_b / 2,
             spec.loss,
             0,
+            spec.at_once,
             rng_a_to_b,
         )));
         let wire_b_to_a = Rc::new(RefCell::new(Wire::new(
             rtt_b_to_a / 2,
             spec.loss,
             spec.syns_lost,
+            spec.at_once,
             rng_b_to_a,
         )));
 
@@ -605,6 +645,7 @@ struct Wire {
     latency: Duration,
     loss: f64,
     syns_lost: usize,
+    at_once: u64,
     rng: ChaCha20Rng,
     next_id: u64,
     /// Where the segments with data begin that got across, and how many did again.
@@ -613,12 +654,13 @@ struct Wire {
 }
 
 impl Wire {
-    fn new(latency: Duration, loss: f64, syns_lost: usize, rng: ChaCha20Rng) -> Self {
+    fn new(latency: Duration, loss: f64, syns_lost: usize, at_once: u64, rng: ChaCha20Rng) -> Self {
         Self {
             queue: BinaryHeap::new(),
             latency,
             loss,
             syns_lost,
+            at_once,
             rng,
             next_id: 0,
             crossed: BTreeSet::new(),
@@ -648,10 +690,12 @@ impl Wire {
                 self.twice += 1;
             }
         }
+        let arrives = (tx_done + self.latency).total_micros() as u64;
+        let arrives = arrives.next_multiple_of(self.at_once);
         self.queue.push(Packet {
             data,
             id: self.next_id,
-            timestamp: tx_done + self.latency,
+            timestamp: Instant::from_micros(arrives as i64),
         });
         self.next_id += 1;
     }

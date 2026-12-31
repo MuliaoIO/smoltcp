@@ -8162,6 +8162,262 @@ mod test {
         recv_nothing!(s, time 1300);
     }
 
+    // Local: when nothing comes, one segment asks what has arrived (Tail Loss Probe, RFC 8985, 7).
+
+    /// So many segments are on the way since 1000, over a line of 20 ms there and back. The timer runs out at 1200.
+    fn socket_on_a_short_line(segments: usize) -> TestSocket {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.remote_has_sack = true;
+        s.set_nagle_enabled(false);
+        s.set_min_rto(Duration::from_millis(200));
+        s.rtte.sample(20);
+        send!(s, time 0, sack(0, &[]));
+        s.send_slice(&b"aaabbbcccdddeeefffggghhhiiijjj"[..3 * segments])
+            .unwrap();
+        for i in 0..segments {
+            recv!(s, time 1000, Ok(segment(i)));
+        }
+        recv_nothing!(s, time 1000);
+        s
+    }
+
+    /// All has arrived, and the one ACK that said so has not. Nothing else will come.
+    #[test]
+    fn test_asks_when_the_ack_of_all_is_lost() {
+        let mut s = socket_on_a_short_line(10);
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(1075))
+        );
+        recv_nothing!(s, time 1074);
+        recv!(s, time 1075, [segment(9)]);
+        recv_nothing!(s, time 1075);
+        send!(s, time 1095, sack(10, &[]));
+        recv_nothing!(s, time 1200);
+        // Which of the two was acknowledged nobody knows, so that is no measurement of the line.
+        assert_eq!(s.rtte.srtt, 20);
+    }
+
+    /// That was no loss: there is as much room as before.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_to_ask_is_not_to_send_less() {
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_mss = 3;
+        s.congestion_controller.inner_mut().set_mss(3);
+        s.remote_has_sack = true;
+        s.set_min_rto(Duration::from_millis(200));
+        s.rtte.sample(20);
+        send!(s, time 0, sack(0, &[]));
+        s.send_slice(b"aaabbbccc").unwrap();
+        recv!(s, time 1000, [segment(0), segment(1), segment(2)]);
+        let before = s.congestion_controller.inner().window();
+        recv!(s, time 1075, [segment(2)]);
+        send!(s, time 1095, sack(3, &[]));
+        assert!(s.congestion_controller.inner().window() >= before);
+        assert_eq!(s.recover, None);
+    }
+
+    /// Three have not arrived, and of the last of them we ask. Its answer tells of the others.
+    #[test]
+    fn test_asks_when_the_last_segments_are_lost() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(7, &[]));
+        recv_nothing!(s, time 1080);
+        recv!(s, time 1081, [segment(9)]);
+        send!(s, time 1101, sack(7, &[(9, 10)]));
+        recv!(s, time 1101, [segment(7), segment(8)]);
+        send!(s, time 1121, sack(10, &[]));
+        recv_nothing!(s, time 1400);
+    }
+
+    /// A question of a few octets, say, and it is lost.
+    #[test]
+    fn test_asks_with_one_that_was_alone() {
+        let mut s = socket_on_a_short_line(1);
+        recv_nothing!(s, time 1074);
+        recv!(s, time 1075, [segment(0)]);
+        send!(s, time 1095, sack(1, &[]));
+        recv_nothing!(s, time 1400);
+    }
+
+    /// Whoever does not answer at all gets it when the timer runs out, and not in between. That is so until he answers.
+    #[test]
+    fn test_does_not_ask_after_the_timer_has_run_out() {
+        let mut s = socket_on_a_short_line(1);
+        recv!(s, time 1075, [segment(0)]);
+        recv_nothing!(s, time 1199);
+        recv!(s, time 1200, [segment(0)]);
+        recv_nothing!(s, time 1599);
+        recv!(s, time 1600, [segment(0)]);
+        send!(s, time 1620, sack(1, &[]));
+        s.send_slice(segment(1).payload).unwrap();
+        recv!(s, time 2000, [segment(1)]);
+        recv_nothing!(s, time 2074);
+        recv!(s, time 2075, [segment(1)]);
+    }
+
+    /// All goes again after that, as fast as the window grows. An answer may be to what went before.
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn test_does_not_ask_until_all_was_sent_again() {
+        let mut s = socket_on_a_short_line(10);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.congestion_controller.inner_mut().set_mss(3);
+        recv!(s, time 1075, [segment(9)]);
+        recv!(s, time 1200, [segment(0)]);
+        send!(s, time 1220, sack(1, &[]));
+        recv!(s, time 1220, [segment(1), segment(2)]);
+        assert_eq!(s.highest_sent(), LOCAL_SEQ + 1 + 30);
+        recv_nothing!(s, time 1619);
+    }
+
+    #[test]
+    fn test_asks_with_a_fin_that_was_alone() {
+        let mut s = socket_on_a_short_line(1);
+        send!(s, time 1020, sack(1, &[]));
+        s.close();
+        let fin = TcpRepr {
+            control: TcpControl::Fin,
+            payload: &[],
+            ..segment(1)
+        };
+        recv!(s, time 1100, [fin]);
+        recv_nothing!(s, time 1170);
+        recv!(s, time 1171, [fin]);
+        recv_nothing!(s, time 1299);
+    }
+
+    /// Without an answer the timer is as it was, and neither later nor sooner. After that we do not ask any more.
+    #[test]
+    fn test_asks_once() {
+        let mut s = socket_on_a_short_line(10);
+        recv!(s, time 1075, [segment(9)]);
+        recv_nothing!(s, time 1199);
+        for i in 0..10 {
+            recv!(s, time 1200, Ok(segment(i)));
+        }
+        // An answer that is so late says nothing of what has just been sent.
+        send!(s, time 1205, sack(0, &[(9, 10)]));
+        recv_nothing!(s, time 1599);
+    }
+
+    /// What is too little to be a loss at once is one if it stays so.
+    #[test]
+    fn test_a_gap_that_stays_is_a_loss() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(2, 4)]));
+        recv_nothing!(s, time 1074);
+        recv!(s, time 1075, [segment(0), segment(1)]);
+    }
+
+    /// What was sent again is lost too, and no more comes that would show it.
+    #[test]
+    fn test_asks_with_the_first_while_losses_are_repaired() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(1, 4), (5, 10)]));
+        recv!(s, time 1020, [segment(0), segment(4)]);
+        recv_nothing!(s, time 1084);
+        recv!(s, time 1095, [segment(0)]);
+        recv_nothing!(s, time 1219);
+    }
+
+    /// The other end has the first one, it says, and does not acknowledge it. There is no gap in front of that.
+    #[test]
+    fn test_asks_once_when_told_that_the_first_arrived() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(2, 8)]));
+        recv!(s, time 1020, [segment(0), segment(1)]);
+        send!(s, time 1021, sack(0, &[(0, 1)]));
+        recv_nothing!(s, time 1084);
+        recv!(s, time 1085, [segment(0)]);
+        recv_nothing!(s, time 1085);
+        assert!(s.socket.poll_at(&mut s.cx) > PollAt::Time(Instant::from_millis(1085)));
+    }
+
+    /// What is acknowledged moves on into what arrived behind a gap, and no further. There is no gap in front either.
+    #[test]
+    fn test_asks_once_when_the_ack_ends_in_what_arrived() {
+        let mut s = socket_on_a_short_line(10);
+        send!(s, time 1020, sack(0, &[(2, 8)]));
+        recv!(s, time 1020, [segment(0), segment(1)]);
+        send!(s, time 1021, sack(3, &[]));
+        recv_nothing!(s, time 1085);
+        recv!(s, time 1086, [segment(3)]);
+        recv_nothing!(s, time 1086);
+    }
+
+    /// Whatever is asked with, even if there is no room in it.
+    #[test]
+    fn test_asks_once_with_an_empty_segment() {
+        let mut s = socket_on_a_short_line(10);
+        s.remote_mss = 0;
+        let empty = TcpRepr {
+            control: TcpControl::None,
+            seq_number: LOCAL_SEQ + 1 + 30,
+            payload: &[],
+            ..segment(0)
+        };
+        recv!(s, time 1075, [empty]);
+        recv_nothing!(s, time 1199);
+    }
+
+    /// The other end has become slow, and loses nothing. It is not asked for ever.
+    #[test]
+    fn test_learns_that_the_line_is_slower() {
+        let mut s = socket_on_a_short_line(0);
+        let mut asked = 0;
+        for i in 0..10 {
+            let sent = 1000 * (i as i64 + 1);
+            s.send_slice(segment(i).payload).unwrap();
+            recv!(s, time sent, Ok(segment(i)));
+            for ms in sent + 1..sent + 120 {
+                s.cx.set_now(Instant::from_millis(ms));
+                let mut sent = 0;
+                s.socket
+                    .dispatch(&mut s.cx, |_, _, _| {
+                        sent += 1;
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                asked += sent;
+            }
+            send!(s, time sent + 120, sack(i + 1, &[]));
+        }
+        assert_eq!(asked, 3);
+    }
+
+    /// The timer sends all again before the answer is here, and then the answer looks like the next loss.
+    #[test]
+    fn test_does_not_ask_if_the_answer_would_be_late() {
+        for (rtt, asks) in [(40, true), (60, false)] {
+            let mut s = socket_established();
+            s.remote_mss = 3;
+            s.remote_has_sack = true;
+            s.set_min_rto(Duration::from_millis(200));
+            s.rtte.sample(rtt);
+            (0..20).for_each(|_| s.rtte.sample(rtt));
+            send!(s, time 0, sack(0, &[]));
+            s.send_slice(b"aaabbb").unwrap();
+            recv!(s, time 1000, [segment(0), segment(1)]);
+            let at = s.socket.poll_at(&mut s.cx);
+            assert_eq!(at < PollAt::Time(Instant::from_millis(1200)), asks);
+        }
+    }
+
+    /// The answer could not say what is missing.
+    #[test]
+    fn test_does_not_ask_without_sack() {
+        let mut s = socket_on_a_short_line(0);
+        s.remote_has_sack = false;
+        s.send_slice(b"aaabbb").unwrap();
+        recv!(s, time 1000, [segment(0), segment(1)]);
+        recv_nothing!(s, time 1199);
+        recv!(s, time 1200, [segment(0), segment(1)]);
+    }
+
     #[test]
     fn test_sack_what_arrived_makes_room_in_the_window() {
         let mut s = socket_with_ten_segments_sent();
