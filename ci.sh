@@ -59,7 +59,7 @@ netsim() {
     # Those without a snapshot, as Agent OS has it, and what the simulator needs.
     cargo test --release --test netsim --no-default-features --features \
         "std,medium-ip,proto-ipv6,socket-tcp,socket-tcp-cubic,async,assembler-max-segment-count-128,_netsim,log,medium-ethernet,proto-ipv4" \
-        -- netsim_queue_filled_by_oneself netsim_lost_syn netsim_nothing_crosses_twice
+        -- netsim_queue_filled_by_oneself netsim_lost_syn netsim_nothing_crosses_twice netsim_one_ack_for_all
 }
 
 check() {
