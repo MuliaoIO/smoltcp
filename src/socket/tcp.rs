@@ -159,6 +159,9 @@ const RTTE_MIN_RTO: u16 = 1000;
 // seconds
 const RTTE_MAX_RTO: u16 = 60_000;
 
+/// So often in succession the timer is set back without a measurement.
+const RTTE_MAX_SET_BACK: u8 = 2;
+
 /// Of so many that we had to ask for, one after the other, the last is measured after all.
 const RTTE_MAX_UNSURE: u8 = 3;
 
@@ -188,6 +191,12 @@ struct RttEstimator {
     rto_count: u8,
     /// So many in succession were not measured because we had to ask.
     unsure: u8,
+    /// When the timer last ran out, until something new is acknowledged.
+    ran_out_at: Option<Instant>,
+    /// So often the timer was set back since something was measured.
+    set_back: u8,
+    /// Something on its way, by its end, and when it went first, whether it went again or not.
+    first: Option<(Instant, TcpSeqNumber)>,
 }
 
 impl Default for RttEstimator {
@@ -203,6 +212,9 @@ impl Default for RttEstimator {
             max_seq_sent: None,
             rto_count: 0,
             unsure: 0,
+            ran_out_at: None,
+            set_back: 0,
+            first: None,
         }
     }
 }
@@ -244,12 +256,10 @@ impl RttEstimator {
             self.rttvar = new_rtt / 2;
         }
 
-        // RFC 6298 (2.2), (2.3)
-        let margin = RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K);
-        self.rto = (self.srtt + margin).clamp(self.min_rto as u32, RTTE_MAX_RTO as u32) as u16;
-
+        self.rto = self.measured_rto();
         self.rto_count = 0;
         self.unsure = 0;
+        self.set_back = 0;
 
         tcp_trace!(
             "rtte: sample={:?} srtt={:?} rttvar={:?} rto={:?}",
@@ -260,6 +270,15 @@ impl RttEstimator {
         );
     }
 
+    /// RFC 6298 (2.2), (2.3)
+    fn measured_rto(&self) -> u16 {
+        (self.srtt + self.margin()).clamp(self.min_rto as u32, RTTE_MAX_RTO as u32) as u16
+    }
+
+    fn margin(&self) -> u32 {
+        RTTE_MIN_MARGIN.max(self.rttvar * RTTE_K)
+    }
+
     fn on_send(&mut self, timestamp: Instant, seq: TcpSeqNumber) {
         if self
             .max_seq_sent
@@ -267,6 +286,7 @@ impl RttEstimator {
             .unwrap_or(true)
         {
             self.max_seq_sent = Some(seq);
+            self.first.get_or_insert((timestamp, seq));
             if self.timestamp.is_none() {
                 self.timestamp = Some((timestamp, seq));
                 tcp_trace!("rtte: sampling at seq={:?}", seq);
@@ -283,7 +303,9 @@ impl RttEstimator {
         }
     }
 
-    fn on_rto(&mut self) {
+    fn on_rto(&mut self, now: Instant) {
+        self.ran_out_at = Some(now);
+
         // RFC 6298 (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
         // maximum value discussed in (2.5) above may be used to provide
         // an upper bound to this doubling operation.
@@ -300,6 +322,34 @@ impl RttEstimator {
             self.rto_count = 0;
             self.have_measurement = false;
             tcp_trace!("rtte: too many retransmissions, clearing srtt, rttvar.");
+        }
+    }
+
+    /// Something new is acknowledged, up to `seq`, and [`Self::on_ack`] has been told.
+    ///
+    /// What was sent again is not measured (Karn), and so the timer would stay as long as it has become. After an outage all
+    /// is sent again, and each segment that gets lost meanwhile would be waited for so long, and twice as long the next time.
+    /// If the first answer after the timer ran out took as long as the line did before, the line is as it was, and so is the
+    /// timer.
+    ///
+    /// On a line that has become slower, the answer to what went before may come just then by chance, and then each time. So
+    /// after two of these one is measured from when it went first: right if the line is slower, and too long at worst.
+    fn on_progress(&mut self, now: Instant, seq: TcpSeqNumber) {
+        let first = self.first.take_if(|(_, end)| seq >= *end);
+        let Some(at) = self.ran_out_at.take() else {
+            return;
+        };
+        let waited = (now - at).total_millis() as u32;
+        if self.srtt == 0 || waited < self.srtt / 2 || waited > self.srtt + self.margin() {
+            return;
+        }
+        if self.set_back < RTTE_MAX_SET_BACK {
+            self.rto = self.measured_rto();
+            self.rto_count = 0;
+            self.have_measurement = true;
+            self.set_back += 1;
+        } else if let Some((sent, _)) = first {
+            self.sample((now - sent).total_millis() as u32);
         }
     }
 
@@ -2638,6 +2688,7 @@ impl<'a> Socket<'a> {
 
             if ack_number > self.local_seq_no {
                 self.ran_out = false;
+                self.rtte.on_progress(cx.now(), ack_number);
             }
 
             // We've processed everything in the incoming segment, so advance the local
@@ -3073,7 +3124,7 @@ impl<'a> Socket<'a> {
                 self.ran_out = true;
 
                 // Inform RTTE, so that it can can handle RTO backoff
-                self.rtte.on_rto();
+                self.rtte.on_rto(cx.now());
             } else {
                 // If a fast rentrasmit timer expired, we should resend only what is known to be missing
                 net_debug!("retransmitting for fast-retransmit");
@@ -12287,6 +12338,49 @@ mod test {
         assert_eq!(r.retransmission_timeout(), Duration::from_millis(1000));
     }
 
+    /// What is measured in between ends it: after that it is the line as it is, and so each outage may set it back.
+    #[test]
+    fn test_rtt_estimator_is_set_back_each_time() {
+        let at = Instant::from_millis;
+        let mut r = RttEstimator {
+            min_rto: 200,
+            ..RttEstimator::default()
+        };
+        r.sample(20);
+        for i in 1..=6 {
+            let (sent, end) = (1000 * i as i64, TcpSeqNumber(10 * i));
+            r.on_send(at(sent), end);
+            r.on_rto(at(sent + 200));
+            r.on_retransmit();
+            r.on_ack(at(sent + 220), end);
+            r.on_progress(at(sent + 220), end);
+            assert_eq!(r.rto, 200, "{i}");
+            r.sample(20);
+        }
+    }
+
+    /// What is answered went before what it would count from. It says nothing of the line.
+    #[test]
+    fn test_rtt_estimator_counts_from_what_is_answered() {
+        let (at, seq) = (Instant::from_millis, TcpSeqNumber);
+        let mut r = RttEstimator {
+            min_rto: 200,
+            ..RttEstimator::default()
+        };
+        r.sample(20);
+        r.set_back = RTTE_MAX_SET_BACK;
+        r.on_send(at(0), seq(10));
+        r.on_send(at(0), seq(20));
+        r.on_progress(at(20), seq(10));
+        r.on_send(at(100), seq(30));
+        r.on_rto(at(200));
+        r.on_progress(at(220), seq(20));
+        assert_eq!(r.rto, 400);
+        r.on_rto(at(600));
+        r.on_progress(at(620), seq(30));
+        assert_eq!(r.srtt, (20 * 7 + 520) / 8 + 1);
+    }
+
     #[test]
     fn test_set_get_rto() {
         let mut s = socket_established();
@@ -12328,7 +12422,7 @@ mod test {
         // Three consecutive timeouts wrap rto_count back to zero, so the guard
         // cannot rely on it alone.
         for _ in 0..3 {
-            s.rtte.on_rto();
+            s.rtte.on_rto(Instant::from_millis(0));
         }
         assert_eq!(s.rtte.rto_count, 0);
         assert_eq!(s.rtte.retransmission_timeout(), Duration::from_millis(400));
