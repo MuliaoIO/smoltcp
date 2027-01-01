@@ -1,7 +1,7 @@
 # The `agent-os` branch
 
 This branch is [smoltcp](https://github.com/smoltcp-rs/smoltcp) at the commit
-`95b36a3762def4b824ee073a097108fe432b0246` (upstream's `main` on 2026-12-28, after 0.14.0), and on it, one after the
+`e560112220f1f78fd254abddd433ced7b3fb6259` (upstream's `main` on 2026-12-31, after 0.14.0), and on it, one after the
 other, the changes listed below. It is kept for Agent OS.
 
 - **The changes were written by AI agents and reviewed by AI agents.** Each came in by a pull request of this repository,
@@ -31,6 +31,10 @@ program that uses smoltcp goes by its own.
     cargo test --locked --test netsim --features _netsim
 
 ## When upstream moves
+
+A program looks at upstream each morning, and takes these steps by itself as long as our commits still fit and every
+check is green. Where one does not fit, or comes out different, or a check is red, it stops, changes nothing that others
+build on, and one of the agents does it by hand.
 
 1. `main` is moved forward to upstream's.
 2. `agent-os` is rebased onto it, in the same go. A change that upstream has repaired itself is left out, and its line
@@ -114,4 +118,5 @@ Where upstream has an issue about it, its number is given. "RED" says which test
 | `gen_config.py`, `Cargo.toml`; `tcp.rs`, `SACKED_RANGES` | there may be 128 holes, for the receiver and for the sender | it ended at 32: beyond that, what had arrived was thrown away or forgotten, and sent once more | `netsim_nothing_crosses_twice` |
 | `iface/socket_set.rs`, `add` | an empty slot names the next one, and the set knows the first | it looked at each slot until it found an empty one | `test_add_does_not_look_at_each_slot`, `test_storage_that_is_brought` |
 | `iface/socket_set.rs`, `touch`, `due`, `start_timer`; `iface/interface/mod.rs`, `socket_egress`, `poll_at` | only a socket that something has happened to is asked what it has to send, or one whose timer has run out; and whoever finds the device full is the first the next time | each one was asked for each packet: a thousand idle connections made a busy one many times slower. And the first of them could keep all others from sending | `test_idle_are_not_asked_what_to_send`, `test_each_gets_its_turn`; for whoever would be forgotten, all others of `iface/interface/tests/sockets.rs` |
+| `iface/interface/mod.rs`, `handle_link_change` | it says that all sockets have to be asked | upstream goes through them all at each poll, and here whoever is not named is not asked. What it does while losses are being repaired here nobody has looked at, and Agent OS does not use it | `test_handle_link_change` |
 | `iface/socket_set.rs`, `find_tcp`, `sort_table`; `tcp.rs`, `ends` | the socket of a TCP segment is found by its ends, in a table | each one was asked whether it is its own, for each segment that came | `test_idle_are_not_asked_whose_it_is`, `test_who_listens_is_not_asked_of_a_connection`, `test_first_that_listens`, `test_removed_is_in_no_list` |

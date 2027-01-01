@@ -652,9 +652,10 @@ impl Interface {
     /// sockets waiting on neighbor resolution still wait for it to finish.
     #[cfg(feature = "socket-tcp")]
     pub fn handle_link_change(&mut self, sockets: &mut SocketSet<'_>) {
+        // Local: as all that changes a socket, this has to have it asked what it wants to send.
         for tcp_socket in sockets
-            .items_mut()
-            .filter_map(|i| crate::socket::tcp::Socket::downcast_mut(&mut i.socket))
+            .iter_mut()
+            .filter_map(|(_, s)| crate::socket::tcp::Socket::downcast_mut(s))
         {
             tcp_socket.handle_link_change();
         }

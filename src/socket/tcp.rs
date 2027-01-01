@@ -3045,7 +3045,7 @@ impl<'a> Socket<'a> {
                     delay: rto,
                 };
             } else if self.timer.is_retransmit() {
-                self.timer.set_for_retransmit(cx.now(), rto);
+                self.timer.set_for_retransmit(cx.now(), rto, None);
             }
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
