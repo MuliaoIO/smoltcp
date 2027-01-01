@@ -160,9 +160,10 @@ impl InterfaceInner {
                 && matches!(self.caps.medium, Medium::Ethernet)
             {
                 let udp_packet = check!(UdpPacket::new_checked(ip_payload));
-                if let Some(dhcp_socket) = sockets
-                    .items_mut()
-                    .find_map(|i| Dhcpv4Socket::downcast_mut(&mut i.socket))
+                let first =
+                    (0..sockets.slots()).find(|i| sockets.socket_mut::<Dhcpv4Socket>(*i).is_some());
+                if let Some(i) = first
+                    && let Some(dhcp_socket) = sockets.socket_mut::<Dhcpv4Socket>(i)
                 {
                     // First check for source and dest ports, then do `UdpRepr::parse` if they match.
                     // This way we avoid validating the UDP checksum twice for all non-DHCP UDP packets (one here, one in `process_udp`)
@@ -176,6 +177,7 @@ impl InterfaceInner {
                             &self.caps.checksum
                         ));
                         dhcp_socket.process(self, &ipv4_repr, &udp_repr, udp_packet.payload());
+                        sockets.touch(i);
                         return None;
                     }
                 }
@@ -330,12 +332,12 @@ impl InterfaceInner {
         let mut handled_by_icmp_socket = false;
 
         #[cfg(all(feature = "socket-icmp", feature = "proto-ipv4"))]
-        for icmp_socket in _sockets
-            .items_mut()
-            .filter_map(|i| icmp::Socket::downcast_mut(&mut i.socket))
-        {
-            if icmp_socket.accepts_v4(self, &ip_repr, &icmp_repr) {
+        for i in 0.._sockets.slots() {
+            if let Some(icmp_socket) = _sockets.socket_mut::<icmp::Socket>(i)
+                && icmp_socket.accepts_v4(self, &ip_repr, &icmp_repr)
+            {
                 icmp_socket.process_v4(self, &ip_repr, &icmp_repr);
+                _sockets.touch(i);
                 handled_by_icmp_socket = true;
             }
         }

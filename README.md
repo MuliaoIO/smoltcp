@@ -1,5 +1,8 @@
 # smoltcp
 
+> **This is a fork.** The branch `agent-os` is smoltcp with the changes made for Agent OS, written by AI agents:
+> [AGENT-OS.md](AGENT-OS.md) says which, and why. Upstream is <https://github.com/smoltcp-rs/smoltcp>.
+
 [![docs.rs](https://docs.rs/smoltcp/badge.svg)](https://docs.rs/smoltcp)
 [![crates.io](https://img.shields.io/crates/v/smoltcp.svg)](https://crates.io/crates/smoltcp)
 [![crates.io](https://img.shields.io/crates/d/smoltcp.svg)](https://crates.io/crates/smoltcp)

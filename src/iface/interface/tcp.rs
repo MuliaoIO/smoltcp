@@ -29,15 +29,19 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        for tcp_socket in sockets
-            .items_mut()
-            .filter_map(|i| Socket::downcast_mut(&mut i.socket))
+        let local = IpEndpoint::new(dst_addr, tcp_repr.dst_port);
+        let remote = IpEndpoint::new(src_addr, tcp_repr.src_port);
+        // Who listens takes neither an ACK nor an RST, and there may be many of them.
+        let can_begin = tcp_repr.ack_number.is_none() && tcp_repr.control != TcpControl::Rst;
+        let found = sockets.find_tcp(&local, &remote, can_begin, |s| {
+            s.accepts(self, &ip_repr, &tcp_repr)
+        });
+        if let Some(i) = found
+            && let Some(tcp_socket) = sockets.socket_mut::<Socket>(i)
         {
-            if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                return tcp_socket
-                    .process(self, &ip_repr, &tcp_repr)
-                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
-            }
+            let answer = tcp_socket.process(self, &ip_repr, &tcp_repr);
+            sockets.touch(i);
+            return answer.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
 
         if tcp_repr.control == TcpControl::Rst

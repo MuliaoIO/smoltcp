@@ -13,6 +13,8 @@ const C: f64 = 0.4;
 const ALPHA_CUBIC: f64 = 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC);
 
 const DEFAULT_MSS: usize = 1024;
+// Until the MSS is known.
+const INITIAL_CWND: usize = DEFAULT_MSS * 2;
 
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -33,13 +35,14 @@ pub struct Cubic {
     // again (RFC 5681 section 3.1).
     in_rto_recovery: bool,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
+    handshake_repeated: bool,
 }
 
 impl Cubic {
     pub fn new() -> Cubic {
         let mut cubic = Cubic {
             w_max: DEFAULT_MSS * 2,
-            cwnd: DEFAULT_MSS * 2,
+            cwnd: INITIAL_CWND,
             mss: DEFAULT_MSS,
             rwnd: DEFAULT_MSS.saturating_mul(64),
             ssthresh: usize::MAX,
@@ -51,6 +54,7 @@ impl Cubic {
             in_fast_recovery: false,
             in_rto_recovery: false,
             idle_start: None,
+            handshake_repeated: false,
         };
         cubic.recompute_k();
         cubic
@@ -91,7 +95,8 @@ impl Controller for Cubic {
     }
 
     fn on_ack(&mut self, now: Instant, len: usize, in_flight: usize, rtt: &RttEstimator) {
-        let segment = len.min(self.mss);
+        // One ACK often speaks for several segments: all that it acknowledges counts, not one segment of it.
+        let mut segment = len.min(self.cwnd);
 
         self.absorb_idle(now);
 
@@ -117,13 +122,15 @@ impl Controller for Cubic {
             self.w_est = self.cwnd as f64;
             return;
         } else if self.cwnd < self.ssthresh {
-            // Slow start: increase `cwnd` by 1 MSS per ACK.
-            self.cwnd = self
-                .cwnd
-                .saturating_add(segment)
-                .min(self.rwnd)
-                .max(self.mss);
-            return;
+            // Slow start: increase `cwnd` by what was acknowledged, up to `ssthresh`
+            // and past it by less than a segment. After a timeout one ACK often speaks
+            // for nearly all that was in flight before it. What is left counts below.
+            let first = segment.min((self.ssthresh - self.cwnd).max(self.mss));
+            self.cwnd = (self.cwnd + first).min(self.rwnd).max(self.mss);
+            segment -= first;
+            if segment == 0 || self.cwnd < self.ssthresh {
+                return;
+            }
         }
 
         // ca: RFC 9438 §4.2 and §4.3: Calculate W_cubic and W_est. Use whichever grows faster.
@@ -235,8 +242,24 @@ impl Controller for Cubic {
         self.idle_start = None;
     }
 
+    fn on_handshake_rto(&mut self) {
+        // A SYN alone was on its way, so `ssthresh` stays: how much the line takes nobody knows yet.
+        // RFC 5681, 3.1, begins with one segment then. Here as in Linux only from the second time on:
+        // the timer begins with one second, no longer with three (RFC 6298), and one lost packet says little.
+        if self.handshake_repeated {
+            self.cwnd = self.mss;
+        }
+        self.handshake_repeated = true;
+    }
+
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        // Known from the handshake on. RFC 6928: ten segments to begin with, if they are
+        // no larger than usual; one only after a handshake that had to be repeated twice.
+        if self.cwnd == INITIAL_CWND {
+            self.cwnd = (10 * mss).min(14_600.max(2 * mss));
+        }
+        self.cwnd = self.cwnd.max(mss);
         self.recompute_k();
     }
 
@@ -466,6 +489,34 @@ mod test {
     }
 
     #[test]
+    fn begins_with_ten_segments() {
+        for (mss, window) in [(536, 5360), (1240, 12_400), (1460, 14_600), (9000, 18_000)] {
+            let mut cubic = Cubic::new();
+            cubic.set_mss(mss);
+            assert_eq!(cubic.window(), window);
+        }
+
+        // After a handshake that got lost once too, and with one after the second time.
+        // Who connects hears of the MSS after that, who listens before.
+        for (lost, window) in [(1, 12_400), (2, 1240), (3, 1240)] {
+            for connects in [true, false] {
+                let mut cubic = Cubic::new();
+                if !connects {
+                    cubic.set_mss(1240);
+                }
+                for _ in 0..lost {
+                    cubic.on_handshake_rto();
+                }
+                if connects {
+                    cubic.set_mss(1240);
+                }
+                assert_eq!(cubic.window(), window, "{lost} {connects}");
+                assert_eq!(cubic.ssthresh, usize::MAX);
+            }
+        }
+    }
+
+    #[test]
     fn slow_start_works() {
         let mut cubic = Cubic::new();
         cubic.set_mss(MSS);
@@ -485,15 +536,17 @@ mod test {
         assert_eq!(cubic.recovery_start, None);
         assert_eq!(cubic.w_max, w_max_before_rto);
 
-        // slow start grows by at most the MSS per ack
+        // slow start grows by what was ACKed, and by no more than the window itself
+        ack(&mut cubic, MSS * 2, Instant::from_millis(0));
+        assert_eq!(cubic.window(), MSS * 2);
         let initial_cwnd = cubic.window();
-        for i in 0..10 {
+        for i in 0..4 {
             let initial_cwnd = cubic.window();
             let now = Instant::from_millis(i);
             ack(&mut cubic, MSS * 2, now);
-            assert_eq!(cubic.window(), initial_cwnd + MSS);
+            assert_eq!(cubic.window(), initial_cwnd + MSS * 2);
         }
-        assert_eq!(cubic.window(), initial_cwnd + MSS * 10);
+        assert_eq!(cubic.window(), initial_cwnd + MSS * 8);
 
         // slow start uses the number of ACKed bytes if they're less than the MSS
         let initial_cwnd = cubic.window();
@@ -511,6 +564,48 @@ mod test {
         ack(&mut cubic, MSS, Instant::from_millis(30));
         assert_eq!(cubic.window(), initial_cwnd + MSS);
         assert_eq!(cubic.ssthresh, initial_cwnd + MSS);
+    }
+
+    #[test]
+    fn slow_start_ends_at_ssthresh() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(MSS);
+        cubic.cwnd = MSS * 12;
+        cubic.ssthresh = MSS * 16;
+        ack(&mut cubic, MSS * 4, Instant::from_millis(0));
+        assert_eq!(cubic.window(), MSS * 16);
+        assert_eq!(cubic.recovery_start, None);
+
+        // With one ACK for more than that, the rest counts as in congestion avoidance.
+        cubic.cwnd = MSS * 12;
+        ack(&mut cubic, MSS * 12, Instant::from_millis(0));
+        assert_eq!(cubic.window(), MSS * 16 + MSS / 2);
+        assert!(cubic.recovery_start.is_some());
+    }
+
+    #[test]
+    fn one_ack_for_many_segments_counts_like_many_acks() {
+        for (what, ssthresh) in [("slow start", usize::MAX), ("avoidance", MSS)] {
+            let grown = |acks: usize| {
+                let mut cubic = Cubic::new();
+                cubic.set_mss(MSS);
+                cubic.set_remote_window(MSS * 1000);
+                cubic.cwnd = MSS * 32;
+                cubic.ssthresh = ssthresh;
+                // So much later than the start of this phase that the curve asks for more.
+                ack(&mut cubic, 1, Instant::from_millis(0));
+                for _ in 0..acks {
+                    ack(&mut cubic, MSS * 16 / acks, Instant::from_millis(4000));
+                }
+                cubic.window() - MSS * 32
+            };
+            let (one, many) = (grown(1), grown(16));
+            assert!(many > MSS, "{what}: it has to grow at all, {many}");
+            assert!(
+                one * 10 >= many * 8,
+                "{what}: {one} for one ACK, {many} for sixteen"
+            );
+        }
     }
 
     #[test]
