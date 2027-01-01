@@ -8461,7 +8461,7 @@ mod test {
         send!(s, time 1220, sack(1, &[]));
         recv!(s, time 1220, [segment(1), segment(2)]);
         assert_eq!(s.highest_sent(), LOCAL_SEQ + 1 + 30);
-        recv_nothing!(s, time 1619);
+        recv_nothing!(s, time 1419);
     }
 
     #[test]
@@ -8795,6 +8795,68 @@ mod test {
         };
         recv!(s, time 1075, [empty]);
         recv_nothing!(s, time 1199);
+    }
+
+    // Local: after an outage the retransmission timer is set back to what it was.
+
+    /// Ten segments, over a line of 20 ms there and back. Nothing got through from 1000 on. The timer has run out three
+    /// times, last at 2400, and waits 1600 ms now.
+    fn socket_after_an_outage() -> TestSocket {
+        let mut s = socket_on_a_short_line(10);
+        recv!(s, time 1075, [segment(9)]);
+        for at in [1200, 1600, 2400] {
+            recv_nothing!(s, time at - 1);
+            for i in 0..10 {
+                recv!(s, time at, Ok(segment(i)));
+            }
+            recv_nothing!(s, time at);
+        }
+        s
+    }
+
+    /// The line is as it was, and loses a segment once more. It was sent before, so nothing has been measured.
+    #[test]
+    fn test_the_timer_is_set_back_after_an_outage() {
+        let mut s = socket_after_an_outage();
+        send!(s, time 2420, sack(1, &[]));
+        // Asks again too, as before the outage.
+        recv_nothing!(s, time 2484);
+        recv!(s, time 2485, [segment(9)]);
+        recv_nothing!(s, time 2619);
+        for i in 1..10 {
+            recv!(s, time 2620, Ok(segment(i)));
+        }
+    }
+
+    /// What is answered is not what the timer sent, but what went before: it has only taken longer. The timer stays.
+    #[test]
+    fn test_the_timer_is_not_set_back_if_the_line_is_slower() {
+        for after in [0, 9, 61, 199] {
+            let mut s = socket_after_an_outage();
+            send!(s, time 2400 + after, sack(1, &[]));
+            recv_nothing!(s, time 2400 + after + 1599);
+            recv!(s, time 2400 + after + 1600, Ok(segment(1)));
+        }
+    }
+
+    /// The timer runs out just before each answer, and so each looks as if the timer had brought it. After two of these
+    /// the third counts from when it went first.
+    #[test]
+    fn test_the_timer_learns_that_the_line_is_slower() {
+        let mut s = socket_on_a_short_line(0);
+        for (i, rto) in [200, 200, 277].into_iter().enumerate() {
+            let sent = 1000 * (i as i64 + 1);
+            s.send_slice(segment(i).payload).unwrap();
+            recv!(s, time sent, Ok(segment(i)));
+            recv!(s, time sent + 75, [segment(i)]);
+            recv!(s, time sent + 200, [segment(i)]);
+            send!(s, time sent + 220, sack(i + 1, &[]));
+            assert_eq!(
+                s.rtte.retransmission_timeout(),
+                Duration::from_millis(rto),
+                "{i}"
+            );
+        }
     }
 
     /// The other end has become slow, and loses nothing. It is not asked for ever.
